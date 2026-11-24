@@ -35,7 +35,12 @@ impl<'a> FileManager<'a> {
 
         valid_directory(src)?;
 
-        let files_to_remove = Self::find_files_to_remove(src, pattern, extension)?;
+        let matcher = if extension.is_none() {
+            Some(filename_glob(pattern)?)
+        } else {
+            None
+        };
+        let files_to_remove = Self::find_files_to_remove(src, matcher.as_ref(), extension)?;
         let progress = if !files_to_remove.is_empty() {
             FileManager::maybe_create_progress_bar(
                 files_to_remove.len().max(1) as u64,
@@ -100,7 +105,7 @@ impl<'a> FileManager<'a> {
     /// Find files matching the pattern or extension
     fn find_files_to_remove(
         dir: &Path,
-        pattern: &str,
+        pattern: Option<&regex::Regex>,
         extension: Option<&str>,
     ) -> Result<Vec<PathBuf>, FileManagerError> {
         let mut files = Vec::new();
@@ -123,7 +128,7 @@ impl<'a> FileManager<'a> {
                 let should_remove = if let Some(ext) = extension {
                     file_name_str.ends_with(ext)
                 } else {
-                    Self::matches_pattern(&file_name_str, pattern)
+                    pattern.is_some_and(|matcher| matcher.is_match(&file_name_str))
                 };
 
                 if should_remove {
@@ -138,43 +143,23 @@ impl<'a> FileManager<'a> {
 
         Ok(files)
     }
+}
 
-    fn matches_pattern(file_name: &str, pattern: &str) -> bool {
-        Self::match_glob(file_name, pattern)
-    }
-
-    fn match_glob(file_name: &str, pattern: &str) -> bool {
-        let regex_pattern = Self::glob_to_regex(pattern);
-        match regex::Regex::new(&regex_pattern) {
-            Ok(regex) => regex.is_match(file_name),
-            Err(_) => false,
+// Filename patterns match the entire name. Only `*` and `?` are special;
+// escaping everything else prevents regex syntax from broadening a removal.
+fn filename_glob(pattern: &str) -> Result<regex::Regex, FileManagerError> {
+    let mut expression = String::from("\\A");
+    for character in pattern.chars() {
+        match character {
+            '*' => expression.push_str("(?s:.*)"),
+            '?' => expression.push_str("(?s:.)"),
+            other => expression.push_str(&regex::escape(&other.to_string())),
         }
     }
-
-    fn glob_to_regex(pattern: &str) -> String {
-        let mut regex = String::new();
-
-        for c in pattern.chars() {
-            match c {
-                '*' => regex.push_str(".*"),
-                '?' => regex.push('.'),
-                '[' => regex.push_str(r"\["),
-                ']' => regex.push_str(r"\]"),
-                '(' => regex.push_str(r"\("),
-                ')' => regex.push_str(r"\)"),
-                '{' => regex.push_str(r"\{"),
-                '}' => regex.push_str(r"\}"),
-                '$' => regex.push_str(r"\$"),
-                '^' => regex.push_str(r"\^"),
-                '+' => regex.push_str(r"\+"),
-                '.' => regex.push_str(r"\."),
-                '\\' => regex.push_str(r"\\\\"),
-                _ => regex.push(c),
-            }
-        }
-
-        regex
-    }
+    expression.push_str("\\z");
+    regex::Regex::new(&expression).map_err(|error| {
+        FileManagerError::InvalidInput(format!("Invalid filename pattern: {error}"))
+    })
 }
 
 #[cfg(test)]
@@ -208,6 +193,44 @@ mod tests {
         assert!(!temp.path().join("root.log").exists());
         assert!(!nested.join("nested.log").exists());
         assert_eq!(std::fs::read(nested.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn removal_patterns_match_whole_names_and_escape_regex_syntax() {
+        let temp = TestDir::new("remove-exact-pattern");
+        for name in [
+            "save.log",
+            "save.log.bak",
+            "other-save.log",
+            "saveXlog",
+            "other",
+        ] {
+            std::fs::write(temp.path().join(name), name).unwrap();
+        }
+        let settings = Settings::default();
+        let manager = FileManager::new(temp.path(), "", &settings);
+        let options = || RemoveOptions {
+            trash: false,
+            dry_run: false,
+            verbose: false,
+        };
+        manager.remove_files("save.log", None, options()).unwrap();
+        assert!(!temp.path().join("save.log").exists());
+        for name in ["save.log.bak", "other-save.log", "saveXlog", "other"] {
+            assert!(temp.path().join(name).exists(), "{name} was removed");
+        }
+        manager.remove_files("save|other", None, options()).unwrap();
+        assert!(temp.path().join("other").exists());
+    }
+
+    #[test]
+    fn filename_globs_support_wildcards_and_literal_metacharacters() {
+        use super::filename_glob;
+        let glob = filename_glob("a[1]|?.log").unwrap();
+        assert!(glob.is_match("a[1]|x.log"));
+        assert!(!glob.is_match("a1|x.log"));
+        assert!(!glob.is_match("a[1]|xy.log"));
+        assert!(filename_glob("*.log").unwrap().is_match("a\nb.log"));
     }
 
     #[test]

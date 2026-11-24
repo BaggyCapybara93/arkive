@@ -79,9 +79,11 @@ cannot be used together.
 arkive remove <PATH> --pattern <PATTERN> [--trash]
 ```
 
-Find matching files below `PATH` and remove them. Quote patterns so the shell
-does not expand them first. Removal is permanent unless `--trash` is supplied
-and trash is enabled.
+Find matching files below `PATH` and remove them. Patterns match the entire
+filename: `*` matches any number of characters, `?` matches one character,
+and other characters are literal. For example, `save.log` does not match
+`save.log.bak`. Quote patterns so the shell does not expand them first.
+Removal is permanent unless `--trash` is supplied and trash is enabled.
 
 ```bash
 arkive --dry-run --verbose remove . --pattern '*.log'
