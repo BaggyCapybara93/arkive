@@ -1,5 +1,8 @@
 use parking_lot::Mutex;
-use std::path::Path;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::metadata_module::{
     core_manager::CoreMetadataManager, error::MetadataError, local_manager::LocalMetadataManager,
@@ -34,6 +37,25 @@ impl MetadataManager {
         let _guard = METADATA_LOCK.lock();
         let _file_lock = self.core.lock(true)?;
         Ok(())
+    }
+
+    pub fn cleanup_temporary_files(&self, dry_run: bool) -> Result<Vec<PathBuf>, MetadataError> {
+        let _guard = METADATA_LOCK.lock();
+        let _file_lock = self.core.lock(!dry_run)?;
+        self.core.check_pending()?;
+        // Refuse cleanup when a missing or unreadable index requires recovery.
+        self.core.load_index()?;
+        let paths = self.core.temporary_files()?;
+        if !dry_run {
+            for (index, path) in paths.iter().enumerate() {
+                fs::remove_file(path).map_err(|source| MetadataError::PartialCleanup {
+                    path: path.clone(),
+                    removed: paths[..index].to_vec(),
+                    source,
+                })?;
+            }
+        }
+        Ok(paths)
     }
 
     #[cfg(test)]
@@ -562,5 +584,95 @@ mod tests {
         fs::rename(core_dir.join("shards"), temp.path().join("saved-shards")).unwrap();
         assert!(manager.rebuild_index(false).is_err());
         assert_eq!(fs::read(core_dir.join("index.json")).unwrap(), original);
+    }
+
+    #[test]
+    fn temporary_cleanup_previews_and_removes_only_owned_regular_files() {
+        let temp = TestDir::new("metadata-cleanup");
+        let source = temp.path().join("save");
+        fs::write(&source, b"save").unwrap();
+        let core = temp.path().join("core");
+        let manager = MetadataManager::from_core(CoreMetadataManager::from_core_dir(core.clone()));
+        manager
+            .update_metadata(MetadataHandler::collect_file(&source).unwrap())
+            .unwrap();
+        let index_temp = core.join(".index.json.tmp.123");
+        let shard_temp = core
+            .join("shards")
+            .join(format!(".dir_{}.json.tmp.456", "a".repeat(64)));
+        let unrelated = core.join("shards/.dir_not-a-hash.json.tmp.456");
+        let wrong_timestamp = core.join(".index.json.tmp.backup");
+        for path in [&index_temp, &shard_temp, &unrelated, &wrong_timestamp] {
+            fs::write(path, b"content").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let symlink = core
+                .join("shards")
+                .join(format!(".dir_{}.json.tmp.789", "b".repeat(64)));
+            std::os::unix::fs::symlink(&source, &symlink).unwrap();
+        }
+        let preview = manager.cleanup_temporary_files(true).unwrap();
+        assert_eq!(preview.len(), 2);
+        assert!(preview.contains(&index_temp) && preview.contains(&shard_temp));
+        assert!(index_temp.exists() && shard_temp.exists());
+        assert_eq!(manager.cleanup_temporary_files(false).unwrap(), preview);
+        assert!(!index_temp.exists() && !shard_temp.exists());
+        assert!(unrelated.exists() && wrong_timestamp.exists() && source.exists());
+        assert!(manager.find_metadata(&source).unwrap().is_some());
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(
+                core.join("shards")
+                    .join(format!(".dir_{}.json.tmp.789", "b".repeat(64)))
+            )
+            .unwrap()
+            .file_type()
+            .is_symlink()
+        );
+    }
+
+    #[test]
+    fn cleanup_requires_recovery_before_removing_temporary_files() {
+        let temp = TestDir::new("metadata-cleanup-pending");
+        let source = temp.path().join("save");
+        fs::write(&source, b"save").unwrap();
+        let core = temp.path().join("core");
+        let manager = MetadataManager::from_core(CoreMetadataManager::from_core_dir(core.clone()));
+        manager
+            .update_metadata(MetadataHandler::collect_file(source).unwrap())
+            .unwrap();
+        let temporary = core.join(".index.json.tmp.123");
+        fs::write(&temporary, b"recoverable").unwrap();
+        manager.core.begin_update().unwrap();
+        assert!(matches!(
+            manager.cleanup_temporary_files(false),
+            Err(MetadataError::InterruptedUpdate { .. })
+        ));
+        assert!(temporary.exists());
+        manager.rebuild_index(false).unwrap();
+        fs::write(core.join("index.json"), b"bad index").unwrap();
+        assert!(matches!(
+            manager.cleanup_temporary_files(false),
+            Err(MetadataError::CorruptIndex { .. })
+        ));
+        assert!(temporary.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_a_symlinked_shard_directory() {
+        let temp = TestDir::new("metadata-cleanup-symlink-dir");
+        let core = temp.path().join("core");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&core).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, core.join("shards")).unwrap();
+        let target = outside.join(format!(".dir_{}.json.tmp.123", "a".repeat(64)));
+        fs::write(&target, b"do not remove").unwrap();
+        fs::write(core.join("index.json"), b"{\"version\":1,\"map\":{}}").unwrap();
+        let manager = MetadataManager::from_core(CoreMetadataManager::from_core_dir(core));
+        assert!(manager.cleanup_temporary_files(false).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"do not remove");
     }
 }

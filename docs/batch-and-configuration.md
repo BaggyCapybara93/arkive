@@ -148,7 +148,18 @@ stop older versions before operating on the same metadata. The filesystem must
 support advisory file locking.
 
 For metadata created by an older version, run `arkive metadata-init-lock` once
-before a dry-run rebuild. This creates only the coordination file and its parent
-directory. A dry run never initializes it. Abandoned temporary shard files are
-ignored, not restored or deleted. The marker detects interrupted processes; it
-does not guarantee recovery after power loss or filesystem failure.
+before a metadata dry run. This creates only the coordination file and its parent
+directory. A dry run never initializes it.
+
+Rebuild ignores abandoned temporary files rather than restoring or deleting
+them. Once recovery is complete, use `arkive --dry-run metadata-cleanup` to
+list recognizable temporary index and shard files, then `arkive metadata-cleanup`
+to remove them. Only regular files matching Arkive's generated names are
+selected; other files and symlinks are left alone. The command refuses to run
+while a transaction marker remains, the index cannot be read, or a metadata
+directory is a symlink. If removal fails partway through, the error lists files
+already removed. Review the preview before removing files, and stop older
+Arkive versions and other programs modifying the metadata directory first.
+
+The marker detects interrupted processes; it does not guarantee recovery after
+power loss or filesystem failure.

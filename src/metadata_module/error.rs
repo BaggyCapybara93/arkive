@@ -35,6 +35,16 @@ pub enum MetadataError {
     #[error("Interrupted metadata update at {path}; run metadata-rebuild before continuing")]
     InterruptedUpdate { path: PathBuf },
 
+    #[error(
+        "Failed to remove temporary metadata file {path}: {source}; files already removed: {removed:?}"
+    )]
+    PartialCleanup {
+        path: PathBuf,
+        removed: Vec<PathBuf>,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("Corrupted shard data at {path}: {source}")]
     CorruptShard {
         path: PathBuf,

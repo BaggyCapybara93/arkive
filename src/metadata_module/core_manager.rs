@@ -82,6 +82,85 @@ impl CoreMetadataManager {
         }
     }
 
+    /// Enumerate only the exact names emitted by the metadata writers. Entries
+    /// that are not regular files, including symlinks, are never candidates.
+    pub(crate) fn temporary_files(&self) -> Result<Vec<PathBuf>, MetadataError> {
+        fn scan(dir: &Path, shards: bool, found: &mut Vec<PathBuf>) -> Result<(), MetadataError> {
+            let metadata = match fs::symlink_metadata(dir) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(MetadataError::io(
+                        "inspect metadata temporary directory",
+                        dir,
+                        e,
+                    ));
+                }
+            };
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(MetadataError::InvalidInput(format!(
+                    "Metadata temporary directory is not a real directory: {dir:?}"
+                )));
+            }
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(MetadataError::io(
+                        "read metadata temporary directory",
+                        dir,
+                        e,
+                    ));
+                }
+            };
+            for entry in entries {
+                let entry = entry
+                    .map_err(|e| MetadataError::io("read metadata temporary entry", dir, e))?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some((prefix, timestamp)) = name.rsplit_once(".tmp.") else {
+                    continue;
+                };
+                if timestamp.is_empty() || !timestamp.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let matches = if shards {
+                    prefix
+                        .strip_prefix(".dir_")
+                        .and_then(|s| s.strip_suffix(".json"))
+                        .is_some_and(|hash| {
+                            hash.len() == 64
+                                && hash
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                } else {
+                    prefix == ".index.json"
+                };
+                if matches
+                    && entry
+                        .file_type()
+                        .map_err(|e| {
+                            MetadataError::io("inspect temporary metadata file", entry.path(), e)
+                        })?
+                        .is_file()
+                {
+                    found.push(entry.path());
+                }
+            }
+            Ok(())
+        }
+        let mut found = Vec::new();
+        scan(
+            self.index_path.parent().expect("index has a parent"),
+            false,
+            &mut found,
+        )?;
+        scan(&self.shards_dir, true, &mut found)?;
+        found.sort();
+        Ok(found)
+    }
+
     /// Lock a persistent coordination file. Never unlink it: processes that
     /// already opened it would otherwise lock a different inode from newcomers.
     pub(crate) fn lock(&self, create: bool) -> Result<fs::File, MetadataError> {
@@ -96,7 +175,7 @@ impl CoreMetadataManager {
         let file = options.open(&path).map_err(|e| {
             if !create && e.kind() == std::io::ErrorKind::NotFound {
                 MetadataError::InvalidInput(format!(
-                    "Metadata lock is not initialized at {path:?}; run `arkive metadata-init-lock` before a dry-run rebuild"
+                    "Metadata lock is not initialized at {path:?}; run `arkive metadata-init-lock` before a metadata dry run"
                 ))
             } else {
                 MetadataError::io("open metadata lock", &path, e)

@@ -88,6 +88,8 @@ impl From<&IgnoreArgs> for IgnoreOptions {
 pub enum Command {
     /// Initialize the persistent metadata coordination lock
     MetadataInitLock,
+    /// List or remove abandoned metadata temporary files
+    MetadataCleanup,
     /// Rebuild the metadata index from intact shards
     MetadataRebuild,
     /// Sort files in one directory into extension-named folders
@@ -886,6 +888,24 @@ pub fn cli_handler(
     dry_run_requested: bool,
 ) -> Result<(), AppError> {
     match cmd {
+        Command::MetadataCleanup => {
+            let paths = crate::metadata_module::MetadataManager::new()
+                .and_then(|manager| manager.cleanup_temporary_files(settings.dry_run))
+                .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+            for path in &paths {
+                println!(
+                    "{} {}",
+                    if settings.dry_run {
+                        "[DRY-RUN] Would remove"
+                    } else {
+                        "Removed"
+                    },
+                    path.display()
+                );
+            }
+            println!("{} temporary metadata file(s)", paths.len());
+            Ok(())
+        }
         Command::MetadataInitLock => {
             if settings.dry_run {
                 println!("[DRY-RUN] Would initialize the metadata coordination lock");
