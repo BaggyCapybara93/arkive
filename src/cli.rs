@@ -86,6 +86,8 @@ impl From<&IgnoreArgs> for IgnoreOptions {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Rebuild the metadata index from intact shards
+    MetadataRebuild,
     /// Sort files in one directory into extension-named folders
     Organize {
         #[command(subcommand)]
@@ -882,6 +884,19 @@ pub fn cli_handler(
     dry_run_requested: bool,
 ) -> Result<(), AppError> {
     match cmd {
+        Command::MetadataRebuild => {
+            let manager = crate::metadata_module::MetadataManager::new()
+                .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+            let count = manager
+                .rebuild_index(settings.dry_run)
+                .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+            if settings.dry_run {
+                println!("[DRY-RUN] Would rebuild metadata index with {count} entries");
+            } else {
+                println!("Rebuilt metadata index with {count} entries");
+            }
+            Ok(())
+        }
         Command::Organize { command } => match command {
             OrganizeCommand::ByExtension {
                 path,

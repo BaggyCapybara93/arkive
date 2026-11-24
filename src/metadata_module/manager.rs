@@ -20,6 +20,11 @@ impl MetadataManager {
         Ok(Self { core })
     }
 
+    pub fn rebuild_index(&self, dry_run: bool) -> Result<usize, MetadataError> {
+        let _guard = METADATA_LOCK.lock();
+        self.core.rebuild_index(dry_run)
+    }
+
     #[cfg(test)]
     pub(crate) fn from_core(core: CoreMetadataManager) -> Self {
         Self { core }
@@ -159,5 +164,50 @@ mod tests {
         let error = manager.remove_metadata_by_key(&canonical).unwrap_err();
         assert!(matches!(error, MetadataError::Io { .. }));
         assert!(shard_path.exists());
+    }
+
+    #[test]
+    fn rebuild_recovers_corrupt_index_and_dry_run_does_not_replace_it() {
+        let temp = TestDir::new("metadata-rebuild");
+        let source = temp.path().join("save.dat");
+        fs::write(&source, b"save data").unwrap();
+        let core_dir = temp.path().join("core");
+        let manager =
+            MetadataManager::from_core(CoreMetadataManager::from_core_dir(core_dir.clone()));
+        manager
+            .update_metadata(MetadataHandler::collect_file(&source).unwrap())
+            .unwrap();
+        let index = core_dir.join("index.json");
+        fs::write(&index, b"broken").unwrap();
+
+        assert_eq!(manager.rebuild_index(true).unwrap(), 1);
+        assert_eq!(fs::read(&index).unwrap(), b"broken");
+        assert_eq!(manager.rebuild_index(false).unwrap(), 1);
+        assert!(manager.find_metadata(&source).unwrap().is_some());
+    }
+
+    #[test]
+    fn rebuild_refuses_corrupt_shard_without_replacing_index() {
+        let temp = TestDir::new("metadata-rebuild-corrupt");
+        let source = temp.path().join("save.dat");
+        fs::write(&source, b"save data").unwrap();
+        let core_dir = temp.path().join("core");
+        let manager =
+            MetadataManager::from_core(CoreMetadataManager::from_core_dir(core_dir.clone()));
+        manager
+            .update_metadata(MetadataHandler::collect_file(&source).unwrap())
+            .unwrap();
+        let index = core_dir.join("index.json");
+        let original = fs::read(&index).unwrap();
+        let shard = manager
+            .core
+            .resolve_shard(&fs::canonicalize(source).unwrap());
+        fs::write(shard, b"broken").unwrap();
+
+        assert!(matches!(
+            manager.rebuild_index(false),
+            Err(MetadataError::CorruptShard { .. })
+        ));
+        assert_eq!(fs::read(index).unwrap(), original);
     }
 }

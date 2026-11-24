@@ -14,6 +14,7 @@ and local-first game-save storage.
 - Rename, remove, deduplicate, and clean up files
 - Organize files into extension folders with optional folder metadata and undo
 - Run file operations from JSON batch files
+- Rebuild the metadata index from intact metadata shards
 - Initialize filesystem-backed vaults and check local or OS-mounted SMB/NFS paths
 - Capture immutable, deduplicated save snapshots and restore them safely
 - Compare current saves with a selected or newest snapshot

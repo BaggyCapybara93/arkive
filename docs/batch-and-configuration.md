@@ -122,3 +122,15 @@ The configuration includes settings such as:
 The timestamp fields are Unix timestamps and are managed automatically. Global
 CLI flags can override selected behavior for one run. Portable backup metadata
 is separate from this runtime configuration.
+
+## Metadata index recovery
+
+If the metadata index becomes corrupt or loses entries after an interrupted
+update, run `arkive --dry-run metadata-rebuild` to inspect the number of entries
+that can be recovered, then run `arkive metadata-rebuild` to replace the index.
+The command reads the shards stored next to the running Arkive executable and
+does not require the original files to still exist. It refuses to replace the
+index if a shard is corrupt, misplaced, or contains duplicate paths. Repair or
+recover those shards first. Stop other Arkive processes while rebuilding; the
+metadata lock only coordinates operations within one process. Abandoned
+temporary shard files are ignored, not restored or deleted.

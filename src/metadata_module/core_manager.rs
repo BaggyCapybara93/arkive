@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::metadata_module::error::MetadataError;
+use crate::metadata_module::local_manager::ShardData;
 
 ///This manages the core metadata folder
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +201,61 @@ impl CoreMetadataManager {
     pub fn lookup_shard(&self, canonical_path: &Path) -> Result<Option<PathBuf>, MetadataError> {
         let index = self.load_index()?;
         Ok(index.map.get(canonical_path).cloned())
+    }
+
+    // Build the entire index before replacing the old one. Never silently skip
+    // an unreadable or misplaced shard: that would turn recovery into data loss.
+    pub fn rebuild_index(&self, dry_run: bool) -> Result<usize, MetadataError> {
+        let entries = fs::read_dir(&self.shards_dir).map_err(|e| {
+            MetadataError::io("read metadata shards directory", &self.shards_dir, e)
+        })?;
+        let mut index = GlobalIndex::default();
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| MetadataError::io("read metadata shard entry", &self.shards_dir, e))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|e| MetadataError::io("inspect metadata shard", &path, e))?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or_else(|| {
+                MetadataError::InvalidInput(format!("Invalid shard name: {path:?}"))
+            })?;
+            // Temporary files are not committed shards and cannot be recovered as such.
+            if name.starts_with('.') && name.contains(".tmp.") && kind.is_file() {
+                continue;
+            }
+            if !kind.is_file() || !name.starts_with("dir_") || !name.ends_with(".json") {
+                return Err(MetadataError::InvalidInput(format!(
+                    "Unexpected metadata shard entry: {path:?}"
+                )));
+            }
+            let bytes =
+                fs::read(&path).map_err(|e| MetadataError::io("read metadata shard", &path, e))?;
+            let shard: ShardData =
+                serde_json::from_slice(&bytes).map_err(|source| MetadataError::CorruptShard {
+                    path: path.clone(),
+                    source,
+                })?;
+            for metadata in shard.entries {
+                let key = metadata.file_path;
+                if !key.is_absolute() || self.resolve_shard(&key) != path {
+                    return Err(MetadataError::InvalidInput(format!(
+                        "Metadata path {key:?} is in the wrong shard {path:?}"
+                    )));
+                }
+                if index.map.insert(key.clone(), path.clone()).is_some() {
+                    return Err(MetadataError::InvalidInput(format!(
+                        "Duplicate metadata path: {key:?}"
+                    )));
+                }
+            }
+        }
+        let count = index.map.len();
+        if !dry_run {
+            self.save_index(&index)?;
+        }
+        Ok(count)
     }
 
     //Index Updating
