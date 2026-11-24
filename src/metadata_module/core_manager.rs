@@ -38,6 +38,40 @@ pub struct CoreMetadataManager {
 }
 
 impl CoreMetadataManager {
+    /// Lock a persistent coordination file. Never unlink it: processes that
+    /// already opened it would otherwise lock a different inode from newcomers.
+    pub(crate) fn lock(&self, create: bool) -> Result<fs::File, MetadataError> {
+        let core_dir = self.index_path.parent().expect("index has a parent");
+        if create {
+            fs::create_dir_all(core_dir)
+                .map_err(|e| MetadataError::io("create metadata directory", core_dir, e))?;
+        }
+        let path = core_dir.join(".metadata.lock");
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(create);
+        let file = options.open(&path).map_err(|e| {
+            if !create && e.kind() == std::io::ErrorKind::NotFound {
+                MetadataError::InvalidInput(format!(
+                    "Metadata lock is not initialized at {path:?}; run `arkive metadata-init-lock` before a dry-run rebuild"
+                ))
+            } else {
+                MetadataError::io("open metadata lock", &path, e)
+            }
+        })?;
+        if !file
+            .metadata()
+            .map_err(|e| MetadataError::io("inspect metadata lock", &path, e))?
+            .is_file()
+        {
+            return Err(MetadataError::InvalidInput(format!(
+                "Metadata lock is not a regular file: {path:?}"
+            )));
+        }
+        file.lock()
+            .map_err(|e| MetadataError::io("acquire metadata lock", &path, e))?;
+        Ok(file)
+    }
+
     pub fn new() -> Result<Self, MetadataError> {
         let exe_dir = std::env::current_exe()
             .map_err(|e| MetadataError::PathError(format!("Failed to get executable path: {}", e)))?

@@ -133,6 +133,14 @@ does not require the original files to still exist. It refuses to replace the
 index if a shard is corrupt, misplaced, or contains duplicate paths. Repair or
 recover those shards first. If the index is missing while the shard directory
 contains entries, metadata operations fail until the index is rebuilt instead
-of treating the store as empty. Stop other Arkive processes while rebuilding; the
-metadata lock only coordinates operations within one process. Abandoned
-temporary shard files are ignored, not restored or deleted.
+of treating the store as empty. Metadata operations and rebuilds coordinate
+through a persistent `.metadata.lock` file in the core directory. The lock is
+released when a process exits; do not delete or replace the file while Arkive
+is running. This coordinates only Arkive versions that support the lock, so
+stop older versions before operating on the same metadata. The filesystem must
+support advisory file locking.
+
+For metadata created by an older version, run `arkive metadata-init-lock` once
+before a dry-run rebuild. This creates only the coordination file and its parent
+directory. A dry run never initializes it. Abandoned temporary shard files are
+ignored, not restored or deleted.

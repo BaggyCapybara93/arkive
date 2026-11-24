@@ -22,7 +22,14 @@ impl MetadataManager {
 
     pub fn rebuild_index(&self, dry_run: bool) -> Result<usize, MetadataError> {
         let _guard = METADATA_LOCK.lock();
+        let _file_lock = self.core.lock(!dry_run)?;
         self.core.rebuild_index(dry_run)
+    }
+
+    pub fn init_lock(&self) -> Result<(), MetadataError> {
+        let _guard = METADATA_LOCK.lock();
+        let _file_lock = self.core.lock(true)?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -32,6 +39,7 @@ impl MetadataManager {
 
     pub fn update_metadata(&self, metadata: Metadata) -> Result<(), MetadataError> {
         let _guard = METADATA_LOCK.lock();
+        let _file_lock = self.core.lock(true)?;
         let canonical = self.core.canonicalize(&metadata.file_path)?;
 
         let shard_path = self.core.resolve_shard(&canonical);
@@ -65,6 +73,7 @@ impl MetadataManager {
 
     pub fn find_metadata(&self, path: &Path) -> Result<Option<Metadata>, MetadataError> {
         let _guard = METADATA_LOCK.lock();
+        let _file_lock = self.core.lock(true)?;
         let canonical = self.core.canonicalize(path)?;
 
         let shard_path = match self.core.lookup_shard(&canonical)? {
@@ -80,6 +89,7 @@ impl MetadataManager {
     /// This also works after the file has been moved or deleted.
     pub fn remove_metadata_by_key(&self, canonical_path: &Path) -> Result<bool, MetadataError> {
         let _guard = METADATA_LOCK.lock();
+        let _file_lock = self.core.lock(true)?;
         let canonical = canonical_path.to_path_buf();
 
         // 1. Look up shard
@@ -123,6 +133,101 @@ mod tests {
     use crate::metadata_module::{error::MetadataError, handler::MetadataHandler};
     use crate::test::TestDir;
     use std::fs;
+
+    #[test]
+    fn dry_run_rebuild_does_not_initialize_the_lock() {
+        let temp = TestDir::new("metadata-dry-lock");
+        let core = temp.path().join("core");
+        fs::create_dir_all(core.join("shards")).unwrap();
+        let manager = MetadataManager::from_core(CoreMetadataManager::from_core_dir(core.clone()));
+        let error = manager.rebuild_index(true).unwrap_err();
+        assert!(error.to_string().contains("metadata-init-lock"));
+        assert!(!core.join(".metadata.lock").exists());
+        manager.init_lock().unwrap();
+        assert_eq!(manager.rebuild_index(true).unwrap(), 0);
+        assert!(!core.join("index.json").exists());
+    }
+
+    // Run as a child of `metadata_operations_wait_for_another_process`.
+    #[test]
+    fn metadata_lock_child() {
+        let Some(root) = std::env::var_os("ARKIVE_TEST_METADATA_LOCK_CHILD") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("core/.metadata.lock"))
+            .unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        fs::write(root.join("child-ready"), b"ready").unwrap();
+        let manager =
+            MetadataManager::from_core(CoreMetadataManager::from_core_dir(root.join("core")));
+        manager
+            .update_metadata(MetadataHandler::collect_file(root.join("child-save")).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn metadata_operations_wait_for_another_process() {
+        use std::{
+            process::{Command, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+        let temp = TestDir::new("metadata-process-lock");
+        let root = temp.path();
+        fs::write(root.join("child-save"), b"child").unwrap();
+        let core = CoreMetadataManager::from_core_dir(root.join("core"));
+        let held = core.lock(true).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "metadata_module::manager::tests::metadata_lock_child",
+                "--nocapture",
+            ])
+            .env("ARKIVE_TEST_METADATA_LOCK_CHILD", root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !root.join("child-ready").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child exited before reporting lock contention"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "child did not report lock contention"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Give the child time to enter update_metadata and verify it cannot
+        // publish while this process still holds the lock.
+        let blocked_until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < blocked_until {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child bypassed the metadata lock"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!root.join("core/index.json").exists());
+        drop(held);
+        assert!(child.wait().unwrap().success());
+        let manager = MetadataManager::from_core(core);
+        assert!(
+            manager
+                .find_metadata(&root.join("child-save"))
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[test]
     fn failed_index_update_restores_the_previous_shard() {

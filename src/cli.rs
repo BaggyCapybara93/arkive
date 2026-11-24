@@ -86,6 +86,8 @@ impl From<&IgnoreArgs> for IgnoreOptions {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Initialize the persistent metadata coordination lock
+    MetadataInitLock,
     /// Rebuild the metadata index from intact shards
     MetadataRebuild,
     /// Sort files in one directory into extension-named folders
@@ -884,6 +886,17 @@ pub fn cli_handler(
     dry_run_requested: bool,
 ) -> Result<(), AppError> {
     match cmd {
+        Command::MetadataInitLock => {
+            if settings.dry_run {
+                println!("[DRY-RUN] Would initialize the metadata coordination lock");
+            } else {
+                crate::metadata_module::MetadataManager::new()
+                    .and_then(|manager| manager.init_lock())
+                    .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+                println!("Initialized metadata coordination lock");
+            }
+            Ok(())
+        }
         Command::MetadataRebuild => {
             let manager = crate::metadata_module::MetadataManager::new()
                 .map_err(|error| AppError::InvalidInput(error.to_string()))?;
