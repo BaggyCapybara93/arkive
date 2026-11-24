@@ -174,6 +174,14 @@ pub enum Command {
         ignore: IgnoreArgs,
     },
 
+    /// Extract an archive into a new directory without backup metadata
+    Extract {
+        /// Archive to extract
+        archive: PathBuf,
+        /// New destination directory
+        destination: PathBuf,
+    },
+
     /// Restore a backup to an explicit destination
     Deploy {
         /// Copied path, moved path, or compressed archive to restore
@@ -1127,6 +1135,13 @@ pub fn cli_handler(
             metadata,
             ignore,
         } => handle_compress(&src, &dest, method, format, metadata, &ignore, settings),
+        Command::Extract {
+            archive,
+            destination,
+        } => {
+            deploy::extract(&archive, &destination, settings)?;
+            Ok(())
+        }
         Command::Deploy {
             backup,
             destination,

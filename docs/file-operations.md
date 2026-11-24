@@ -72,6 +72,28 @@ arkive compress data/ backup/data.tar.zst --metadata
 Timestamped destination names are controlled by the `use_timestamp`
 configuration setting. There is no separate `--timestamp` option.
 
+## Extract
+
+```text
+arkive extract <ARCHIVE> <DESTINATION>
+```
+
+Extract an archive without a metadata sidecar. Arkive recognizes `.tar`,
+`.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.tar.lz4`, `.tar.xz`,
+`.tar.bz2`/`.tbz`/`.tbz2`, and `.zip` by filename. The destination must not
+exist; it is created as a directory containing the archive's top-level entries.
+Extraction stages the contents before publication and refuses links, special
+files, duplicate entry paths, unsafe paths, and existing destinations. The
+limits described below for compressed deployment also apply to extraction;
+tar streams may have at most 1 MiB of decoded trailing data after the end marker,
+and Zstandard extraction limits the decoder window to 256 MiB.
+`--dry-run` checks the filename and paths but does not inspect archive contents.
+
+```bash
+arkive --dry-run extract saves.tar.zst ./extracted-saves
+arkive extract saves.tar.zst ./extracted-saves
+```
+
 ## Portable backup metadata and deploy
 
 Pass `--metadata` to `copy`, `move`, or `compress` to write a portable

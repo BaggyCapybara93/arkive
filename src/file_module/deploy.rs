@@ -14,6 +14,7 @@ use xz2::stream::Stream as XzStream;
 use crate::file_module::compress::{ArchiveFormat, CompressionMethod};
 use crate::file_module::copy::copy_dir_recursive;
 use crate::file_module::error::FileManagerError;
+use crate::file_module::manager::FileManager;
 use crate::file_module::ops::{
     create_temp_dir_sibling, create_temp_file_sibling, restore_displaced_after_failed_install,
 };
@@ -452,9 +453,19 @@ fn extract_archive_limited<R: Read>(
     staging: &Path,
     limits: ArchiveLimits,
 ) -> Result<(), FileManagerError> {
+    extract_tar_with_policy(reader, staging, limits, false)
+}
+
+fn extract_tar_with_policy<R: Read>(
+    reader: R,
+    staging: &Path,
+    limits: ArchiveLimits,
+    strict: bool,
+) -> Result<(), FileManagerError> {
     let mut archive = tar::Archive::new(reader);
     let mut entries = 0u64;
     let mut total_bytes = 0u64;
+    let mut paths = HashSet::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -470,6 +481,19 @@ fn extract_archive_limited<R: Read>(
 
         let path = entry.path()?.into_owned();
         validate_archive_path(&path, limits)?;
+        if strict {
+            let entry_type = entry.header().entry_type();
+            if !entry_type.is_file() && !entry_type.is_dir() {
+                return Err(FileManagerError::InvalidInput(format!(
+                    "Unsupported tar entry type at {path:?}"
+                )));
+            }
+            if !paths.insert(path.clone()) {
+                return Err(FileManagerError::InvalidInput(format!(
+                    "Tar archive contains a duplicate entry path: {path:?}"
+                )));
+            }
+        }
         if entry.header().entry_type().is_symlink() {
             return Err(FileManagerError::InvalidInput(format!(
                 "Tar archive entry is a symbolic link: {path:?}"
@@ -492,10 +516,149 @@ fn extract_archive_limited<R: Read>(
             )));
         }
 
-        // Restores do not need archive ownership, mode, or timestamp metadata.
-        entry.set_preserve_permissions(false);
-        entry.set_preserve_mtime(false);
-        entry.unpack_in(staging)?;
+        if strict {
+            let output = staging.join(&path);
+            if entry.header().entry_type().is_dir() {
+                if size != 0 {
+                    return Err(FileManagerError::InvalidInput(format!(
+                        "Tar directory entry has unexpected data: {path:?}"
+                    )));
+                }
+                fs::create_dir_all(&output)?;
+            } else {
+                if let Some(parent) = output.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&output)?;
+                let copied = io::copy(&mut entry.by_ref().take(size.saturating_add(1)), &mut file)?;
+                if copied != size {
+                    return Err(FileManagerError::InvalidInput(format!(
+                        "Tar archive entry size does not match its data: {path:?}"
+                    )));
+                }
+            }
+        } else {
+            // Restores do not need archive ownership, mode, or timestamp metadata.
+            entry.set_preserve_permissions(false);
+            entry.set_preserve_mtime(false);
+            entry.unpack_in(staging)?;
+        }
+    }
+    if strict {
+        // Consume the decoder through its trailer so truncated streams and
+        // checksums are checked. Bound trailing output after the tar end marker.
+        const MAX_TRAILING_BYTES: u64 = 1024 * 1024;
+        let mut trailing = archive.into_inner().take(MAX_TRAILING_BYTES + 1);
+        if io::copy(&mut trailing, &mut io::sink())? > MAX_TRAILING_BYTES {
+            return Err(FileManagerError::InvalidInput(
+                "Archive has excessive trailing data".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ExtractFormat {
+    Tar(Option<CompressionMethod>),
+    Zip,
+}
+
+fn infer_extract_format(path: &Path) -> Result<ExtractFormat, FileManagerError> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let format = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        ExtractFormat::Tar(Some(CompressionMethod::Gzip))
+    } else if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
+        ExtractFormat::Tar(Some(CompressionMethod::Zstd))
+    } else if name.ends_with(".tar.lz4") {
+        ExtractFormat::Tar(Some(CompressionMethod::Lz4))
+    } else if name.ends_with(".tar.xz") {
+        ExtractFormat::Tar(Some(CompressionMethod::Xz))
+    } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz") || name.ends_with(".tbz2") {
+        ExtractFormat::Tar(Some(CompressionMethod::Bzip2))
+    } else if name.ends_with(".tar") {
+        ExtractFormat::Tar(None)
+    } else if name.ends_with(".zip") {
+        ExtractFormat::Zip
+    } else {
+        return Err(FileManagerError::InvalidInput(format!(
+            "Unsupported archive extension: {path:?}"
+        )));
+    };
+    Ok(format)
+}
+
+/// Extract an archive into a new directory without consulting deployment metadata.
+pub fn extract(archive: &Path, target: &Path, settings: &Settings) -> Result<(), FileManagerError> {
+    let _guard = FileManager::acquire_paths([archive, target]);
+    let format = infer_extract_format(archive)?;
+    let source = fs::symlink_metadata(archive)?;
+    if !source.is_file() || source.file_type().is_symlink() {
+        return Err(FileManagerError::InvalidInput(format!(
+            "Archive must be a regular file: {archive:?}"
+        )));
+    }
+    if target.file_name().is_none() || target_is_occupied(target)? {
+        return Err(FileManagerError::InvalidInput(format!(
+            "Extraction destination must not exist: {target:?}"
+        )));
+    }
+    if settings.dry_run {
+        println!("[DRY-RUN] Would extract {archive:?} to {target:?}");
+        return Ok(());
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = create_temp_dir_sibling(target)?;
+    let result = (|| {
+        let file = fs::File::open(archive)?;
+        match format {
+            ExtractFormat::Zip => {
+                let mut archive = zip::ZipArchive::new(file).map_err(zip_error)?;
+                extract_zip_limited(&mut archive, &staging, ARCHIVE_LIMITS)?;
+            }
+            ExtractFormat::Tar(method) => {
+                let reader: Box<dyn Read> = match method {
+                    None => Box::new(file),
+                    Some(CompressionMethod::Gzip) => Box::new(GzDecoder::new(file)),
+                    Some(CompressionMethod::Zstd) => {
+                        let mut decoder = zstd::Decoder::new(file)?;
+                        decoder.window_log_max(28)?;
+                        Box::new(decoder)
+                    }
+                    Some(CompressionMethod::Lz4) => Box::new(FrameDecoder::new(file)),
+                    Some(CompressionMethod::Xz) => {
+                        let stream = XzStream::new_stream_decoder(MAX_XZ_DECODER_MEMORY_BYTES, 0)
+                            .map_err(|e| {
+                            FileManagerError::InvalidInput(format!(
+                                "Could not initialize memory-limited XZ decoder: {e}"
+                            ))
+                        })?;
+                        Box::new(XzDecoder::new_stream(file, stream))
+                    }
+                    Some(CompressionMethod::Bzip2) => Box::new(BzDecoder::new(file)),
+                };
+                extract_tar_with_policy(reader, &staging, ARCHIVE_LIMITS, true)?;
+            }
+        }
+        publish_staged(&staging, target, false)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result?;
+    if settings.verbose {
+        println!("Extracted {archive:?} to {target:?}");
     }
     Ok(())
 }
@@ -782,7 +945,7 @@ fn remove_staged(path: &Path) -> Result<(), FileManagerError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ArchiveLimits, BackupKind, DeploymentManifest, deploy, extract_archive_limited,
+        ArchiveLimits, BackupKind, DeploymentManifest, deploy, extract, extract_archive_limited,
         publish_new, publish_staged, replace_staged, save_compressed_manifest_with_ignores,
         save_manifest, save_manifest_with_ignores,
     };
@@ -830,6 +993,108 @@ mod tests {
                 .unwrap();
         }
         archive.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn standalone_extract_supports_all_archive_formats_without_metadata() {
+        let temp = TestDir::new("extract-formats");
+        let source = temp.path().join("saves");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("save.dat"), b"save").unwrap();
+        for (suffix, method) in [
+            ("tar.gz", CompressionMethod::Gzip),
+            ("tar.zst", CompressionMethod::Zstd),
+            ("tar.lz4", CompressionMethod::Lz4),
+            ("tar.xz", CompressionMethod::Xz),
+            ("tar.bz2", CompressionMethod::Bzip2),
+        ] {
+            let archive = temp.path().join(format!("archive.{suffix}"));
+            let target = temp.path().join(format!("out-{suffix}"));
+            FileManager::new(&source, &archive, &Settings::default())
+                .compress_path(method, false)
+                .unwrap();
+            extract(&archive, &target, &Settings::default()).unwrap();
+            assert_eq!(fs::read(target.join("saves/save.dat")).unwrap(), b"save");
+        }
+        let zip = temp.path().join("archive.zip");
+        FileManager::new(&source, &zip, &Settings::default())
+            .compress_zip_path(false)
+            .unwrap();
+        let target = temp.path().join("out-zip");
+        extract(&zip, &target, &Settings::default()).unwrap();
+        assert_eq!(fs::read(target.join("saves/save.dat")).unwrap(), b"save");
+        let raw = temp.path().join("external.tar");
+        let mut builder = tar::Builder::new(Vec::new());
+        for name in ["first", "second"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o600);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, &b"data"[..])
+                .unwrap();
+        }
+        fs::write(&raw, builder.into_inner().unwrap()).unwrap();
+        let target = temp.path().join("out-tar");
+        extract(&raw, &target, &Settings::default()).unwrap();
+        assert_eq!(fs::read(target.join("first")).unwrap(), b"data");
+        assert_eq!(fs::read(target.join("second")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn standalone_extract_rejects_invalid_archives_and_preserves_destinations() {
+        let temp = TestDir::new("extract-safety");
+        let archive = temp.path().join("input.tar.gz");
+        fs::write(&archive, gzip_archive(&[("save", b"contents")])).unwrap();
+        let existing = temp.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("keep"), b"keep").unwrap();
+        assert!(extract(&archive, &existing, &Settings::default()).is_err());
+        assert_eq!(fs::read(existing.join("keep")).unwrap(), b"keep");
+        let target = temp.path().join("output");
+        let dry = Settings {
+            dry_run: true,
+            ..Settings::default()
+        };
+        extract(&archive, &target, &dry).unwrap();
+        assert!(!target.exists());
+        let mut corrupt = fs::read(&archive).unwrap();
+        let index = corrupt.len() - 8;
+        corrupt[index] ^= 0xff;
+        fs::write(&archive, corrupt).unwrap();
+        assert!(extract(&archive, &target, &Settings::default()).is_err());
+        assert!(!target.exists());
+        fs::write(
+            &archive,
+            gzip_archive(&[("duplicate", b"a"), ("duplicate", b"b")]),
+        )
+        .unwrap();
+        assert!(extract(&archive, &target, &Settings::default()).is_err());
+        assert!(!target.exists());
+        let zip = temp.path().join("unsafe.zip");
+        fs::write(&zip, zip_archive(&[("../escape", b"bad")])).unwrap();
+        assert!(extract(&zip, &target, &Settings::default()).is_err());
+        assert!(!target.exists() && !temp.path().join("escape").exists());
+    }
+
+    #[test]
+    fn standalone_extract_rejects_tar_hard_links() {
+        let temp = TestDir::new("extract-hardlink");
+        let archive = temp.path().join("input.tar");
+        let target = temp.path().join("output");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o600);
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_link_name("elsewhere").unwrap();
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "link", std::io::empty())
+            .unwrap();
+        fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+        assert!(extract(&archive, &target, &Settings::default()).is_err());
+        assert!(!target.exists());
     }
 
     #[cfg(unix)]
