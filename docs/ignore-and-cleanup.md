@@ -110,6 +110,7 @@ exist, and Arkive will not overwrite an existing file, directory, or symlink.
 Items trashed before metadata was introduced appear with `legacy:` IDs and
 require `--destination` because their original paths are unknown. `list-trash`
 and `empty-trash` remain available as aliases for listing and emptying trash.
+Listing an empty or nonexistent trash does not create a trash directory.
 Emptying permanently removes the trash contents.
 
 ## Deduplicate

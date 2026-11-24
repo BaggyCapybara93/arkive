@@ -379,30 +379,37 @@ impl<'a> FileManager<'a> {
     pub fn list_trash(_settings: &Settings) -> Result<(), FileManagerError> {
         let lock_path = Self::trash_path()?;
         let _guard = Self::acquire_paths([lock_path.as_path()]);
-        let trash = Self::trash_dir()?;
+        list_trash_at(&lock_path)
+    }
+}
 
-        for entry in fs::read_dir(&trash)? {
-            let entry = entry?;
-            if entry.file_name() == MANAGED_DIR {
-                for item in fs::read_dir(entry.path())? {
-                    let item = item?;
-                    let metadata = read_metadata(&item.path())?;
-                    println!(
-                        "{}\t{}\t{}",
-                        item.file_name().to_string_lossy(),
-                        metadata.deleted_at.to_rfc3339(),
-                        metadata.original_path.display()
-                    );
-                }
-            } else {
+fn list_trash_at(trash: &Path) -> Result<(), FileManagerError> {
+    let entries = match fs::read_dir(trash) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == MANAGED_DIR {
+            for item in fs::read_dir(entry.path())? {
+                let item = item?;
+                let metadata = read_metadata(&item.path())?;
                 println!(
-                    "legacy:{}\tunknown\tunknown",
-                    entry.file_name().to_string_lossy()
+                    "{}\t{}\t{}",
+                    item.file_name().to_string_lossy(),
+                    metadata.deleted_at.to_rfc3339(),
+                    metadata.original_path.display()
                 );
             }
+        } else {
+            println!(
+                "legacy:{}\tunknown\tunknown",
+                entry.file_name().to_string_lossy()
+            );
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -416,6 +423,26 @@ mod tests {
 
     fn cross_device(_: &Path, _: &Path) -> Result<(), FileManagerError> {
         Err(io::Error::from(ErrorKind::CrossesDevices).into())
+    }
+
+    #[test]
+    fn listing_missing_trash_does_not_create_it() {
+        let temp = TestDir::new("trash-list-missing");
+        let trash = temp.path().join("trash");
+
+        super::list_trash_at(&trash).unwrap();
+
+        assert!(!trash.exists());
+    }
+
+    #[test]
+    fn listing_trash_reports_non_directory_errors() {
+        let temp = TestDir::new("trash-list-file");
+        let trash = temp.path().join("trash");
+        fs::write(&trash, b"not a directory").unwrap();
+
+        assert!(super::list_trash_at(&trash).is_err());
+        assert_eq!(fs::read(trash).unwrap(), b"not a directory");
     }
 
     #[test]

@@ -152,8 +152,10 @@ mod tests {
         let last = temp.path().join("z");
         std::fs::write(&last, b"same").unwrap();
         std::fs::write(&first, b"same").unwrap();
-        let mut settings = Settings::default();
-        settings.dry_run = true;
+        let mut settings = Settings {
+            dry_run: true,
+            ..Settings::default()
+        };
         FileManager::new(temp.path(), "", &settings)
             .folder_deduplication(false)
             .unwrap();
