@@ -71,7 +71,11 @@ arkive rename --recursive src/ '{name}.old.{ext}' --pattern '*.tmp'
 Templates support `{name}` (without the final extension), `{ext}` (without
 the dot), and `{original}` (the complete original name). If the template has
 no dot, the original extension is preserved. `--pattern` and `--extension`
-cannot be used together.
+cannot be used together. A template must produce a single nonempty file name,
+without path separators. Arkive checks planned destinations for each directory
+before renaming its entries. Recursive renames and unexpected errors during
+execution can still leave earlier renames in place; preview with `--dry-run`
+and `--verbose` first.
 
 ## Remove matching files
 

@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use crate::file_module::FileManager;
 use crate::file_module::error::FileManagerError;
@@ -75,6 +76,8 @@ impl<'a> FileManager<'a> {
 
         matched_paths.sort();
 
+        let mut planned = Vec::new();
+        let mut destinations = HashSet::new();
         for path in matched_paths {
             let file_name = path
                 .file_name()
@@ -90,8 +93,17 @@ impl<'a> FileManager<'a> {
                 continue;
             }
 
+            if !destinations.insert(new_path.clone()) {
+                return Err(FileManagerError::InvalidInput(format!(
+                    "Multiple entries would be renamed to {new_path:?}"
+                )));
+            }
+            ensure_destination_absent(&new_path)?;
+            planned.push((path, new_path));
+        }
+
+        for (path, new_path) in planned {
             if self.settings.dry_run {
-                ensure_destination_absent(&new_path)?;
                 if self.settings.verbose {
                     println!("[DRY-RUN] Would rename {:?} to {:?}", path, new_path);
                 }
@@ -197,9 +209,24 @@ impl<'a> FileManager<'a> {
         result = result.replace("{ext}", &extension);
         result = result.replace("{original}", file_name);
 
+        if result.is_empty() {
+            return Err(FileManagerError::InvalidInput(
+                "Rename template produced an empty file name".into(),
+            ));
+        }
         if !extension.is_empty() && !result.contains('.') {
             result.push('.');
             result.push_str(&extension);
+        }
+
+        let mut components = Path::new(&result).components();
+        if result.contains(['/', '\\'])
+            || !matches!(components.next(), Some(Component::Normal(_)))
+            || components.next().is_some()
+        {
+            return Err(FileManagerError::InvalidInput(format!(
+                "Rename template must produce a single file name: {result:?}"
+            )));
         }
 
         Ok(result)
@@ -226,6 +253,71 @@ mod tests {
     fn rename_templates_preserve_extension_when_missing() {
         let renamed = FileManager::build_renamed_name("notes.txt", "prefix-{name}").unwrap();
         assert_eq!(renamed, "prefix-notes.txt");
+    }
+
+    #[test]
+    fn bulk_rename_rejects_paths_in_templates_without_moving_files() {
+        let temp = TestDir::new("bulk-rename-template-path");
+        let source = temp.path().join("source.txt");
+        std::fs::write(&source, b"source").unwrap();
+        let settings = Settings::default();
+        for template in [
+            "../outside",
+            "/tmp/outside",
+            "nested/{name}",
+            "nested\\{name}",
+            "",
+        ] {
+            assert!(
+                FileManager::new(temp.path(), "", &settings)
+                    .rename_matching_items(Some("*.txt"), None, false, template)
+                    .is_err(),
+                "template {template:?}"
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        }
+    }
+
+    #[test]
+    fn bulk_rename_preflights_collisions_before_changing_directory() {
+        let temp = TestDir::new("bulk-rename-preflight");
+        let first = temp.path().join("a.txt");
+        let second = temp.path().join("b.txt");
+        let collision = temp.path().join("new-b.txt");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        std::fs::write(&collision, b"existing").unwrap();
+        for dry_run in [true, false] {
+            let settings = Settings {
+                dry_run,
+                ..Settings::default()
+            };
+            assert!(
+                FileManager::new(temp.path(), "", &settings)
+                    .rename_matching_items(Some("?.txt"), None, false, "new-{name}")
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&first).unwrap(), b"first");
+            assert_eq!(std::fs::read(&second).unwrap(), b"second");
+            assert_eq!(std::fs::read(&collision).unwrap(), b"existing");
+            assert!(!temp.path().join("new-a.txt").exists());
+        }
+    }
+
+    #[test]
+    fn bulk_rename_rejects_duplicate_planned_destinations() {
+        let temp = TestDir::new("bulk-rename-duplicate");
+        std::fs::write(temp.path().join("a.txt"), b"first").unwrap();
+        std::fs::write(temp.path().join("b.txt"), b"second").unwrap();
+        let settings = Settings::default();
+        assert!(
+            FileManager::new(temp.path(), "", &settings)
+                .rename_matching_items(Some("*.txt"), None, false, "same")
+                .is_err()
+        );
+        assert!(temp.path().join("a.txt").exists());
+        assert!(temp.path().join("b.txt").exists());
+        assert!(!temp.path().join("same.txt").exists());
     }
 
     #[test]
