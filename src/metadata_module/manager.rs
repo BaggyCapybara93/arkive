@@ -23,7 +23,11 @@ impl MetadataManager {
     pub fn rebuild_index(&self, dry_run: bool) -> Result<usize, MetadataError> {
         let _guard = METADATA_LOCK.lock();
         let _file_lock = self.core.lock(!dry_run)?;
-        self.core.rebuild_index(dry_run)
+        let count = self.core.rebuild_index(dry_run)?;
+        if !dry_run {
+            self.core.finish_update()?;
+        }
+        Ok(count)
     }
 
     pub fn init_lock(&self) -> Result<(), MetadataError> {
@@ -40,6 +44,7 @@ impl MetadataManager {
     pub fn update_metadata(&self, metadata: Metadata) -> Result<(), MetadataError> {
         let _guard = METADATA_LOCK.lock();
         let _file_lock = self.core.lock(true)?;
+        self.core.check_pending()?;
         let canonical = self.core.canonicalize(&metadata.file_path)?;
 
         let shard_path = self.core.resolve_shard(&canonical);
@@ -50,6 +55,7 @@ impl MetadataManager {
 
         let local = LocalMetadataManager::new(shard_path.clone());
         let previous_shard = local.load()?;
+        self.core.begin_update()?;
         local.upsert(Metadata {
             file_path: canonical.clone(),
             ..metadata
@@ -68,12 +74,13 @@ impl MetadataManager {
             };
         }
 
-        Ok(())
+        self.core.finish_update()
     }
 
     pub fn find_metadata(&self, path: &Path) -> Result<Option<Metadata>, MetadataError> {
         let _guard = METADATA_LOCK.lock();
         let _file_lock = self.core.lock(true)?;
+        self.core.check_pending()?;
         let canonical = self.core.canonicalize(path)?;
 
         let shard_path = match self.core.lookup_shard(&canonical)? {
@@ -90,6 +97,7 @@ impl MetadataManager {
     pub fn remove_metadata_by_key(&self, canonical_path: &Path) -> Result<bool, MetadataError> {
         let _guard = METADATA_LOCK.lock();
         let _file_lock = self.core.lock(true)?;
+        self.core.check_pending()?;
         let canonical = canonical_path.to_path_buf();
 
         // 1. Look up shard
@@ -105,6 +113,7 @@ impl MetadataManager {
         // 2. Remove from shard
         let local = LocalMetadataManager::new(shard_path.clone());
         let previous_shard = local.load()?;
+        self.core.begin_update()?;
         let removed = local.remove(&canonical)?;
 
         // 3. Update index if removed
@@ -123,6 +132,7 @@ impl MetadataManager {
             }
         }
 
+        self.core.finish_update()?;
         Ok(removed)
     }
 }
@@ -170,6 +180,85 @@ mod tests {
         manager
             .update_metadata(MetadataHandler::collect_file(root.join("child-save")).unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn interrupted_update_child() {
+        let Some(root) = std::env::var_os("ARKIVE_TEST_METADATA_INTERRUPTED_CHILD") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let core = CoreMetadataManager::from_core_dir(root.join("core"));
+        let _lock = core.lock(true).unwrap();
+        core.begin_update().unwrap();
+        let source = root.join("child-save");
+        let canonical = fs::canonicalize(&source).unwrap();
+        LocalMetadataManager::new(core.resolve_shard(&canonical))
+            .upsert(Metadata {
+                file_path: canonical,
+                ..MetadataHandler::collect_file(source).unwrap()
+            })
+            .unwrap();
+        fs::write(root.join("child-ready"), b"ready").unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn killed_writer_leaves_detectable_and_recoverable_update() {
+        use std::{
+            process::{Command, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+        let temp = TestDir::new("metadata-killed-writer");
+        let root = temp.path();
+        let first = root.join("first");
+        fs::write(&first, b"first").unwrap();
+        fs::write(root.join("child-save"), b"second").unwrap();
+        let manager =
+            MetadataManager::from_core(CoreMetadataManager::from_core_dir(root.join("core")));
+        manager
+            .update_metadata(MetadataHandler::collect_file(&first).unwrap())
+            .unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "metadata_module::manager::tests::interrupted_update_child",
+                "--nocapture",
+            ])
+            .env("ARKIVE_TEST_METADATA_INTERRUPTED_CHILD", root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !root.join("child-ready").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child exited before interruption point"
+            );
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child did not reach interruption point");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(
+            manager.find_metadata(&first),
+            Err(MetadataError::InterruptedUpdate { .. })
+        ));
+        assert_eq!(manager.rebuild_index(false).unwrap(), 2);
+        assert!(
+            manager
+                .find_metadata(&root.join("child-save"))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -352,5 +441,126 @@ mod tests {
             .unwrap();
         assert!(manager.find_metadata(&first).unwrap().is_some());
         assert!(manager.find_metadata(&second).unwrap().is_some());
+    }
+
+    #[test]
+    fn interrupted_shard_update_requires_rebuild_before_metadata_operations() {
+        let temp = TestDir::new("metadata-interrupted-update");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let core_dir = temp.path().join("core");
+        let manager =
+            MetadataManager::from_core(CoreMetadataManager::from_core_dir(core_dir.clone()));
+        manager
+            .update_metadata(MetadataHandler::collect_file(&first).unwrap())
+            .unwrap();
+        let canonical = fs::canonicalize(&second).unwrap();
+        manager.core.begin_update().unwrap();
+        let shard = LocalMetadataManager::new(manager.core.resolve_shard(&canonical));
+        shard
+            .upsert(Metadata {
+                file_path: canonical.clone(),
+                ..MetadataHandler::collect_file(&second).unwrap()
+            })
+            .unwrap();
+
+        assert!(matches!(
+            manager.find_metadata(&first),
+            Err(MetadataError::InterruptedUpdate { .. })
+        ));
+        assert!(matches!(
+            manager.remove_metadata_by_key(&canonical),
+            Err(MetadataError::InterruptedUpdate { .. })
+        ));
+        assert!(matches!(
+            manager.update_metadata(MetadataHandler::collect_file(&second).unwrap()),
+            Err(MetadataError::InterruptedUpdate { .. })
+        ));
+        assert_eq!(manager.rebuild_index(true).unwrap(), 2);
+        assert!(core_dir.join(".metadata.pending").exists());
+        assert_eq!(manager.rebuild_index(false).unwrap(), 2);
+        assert!(!core_dir.join(".metadata.pending").exists());
+        assert!(manager.find_metadata(&first).unwrap().is_some());
+        assert!(manager.find_metadata(&second).unwrap().is_some());
+    }
+
+    #[test]
+    fn recovery_handles_an_interruption_before_the_first_shard() {
+        let temp = TestDir::new("metadata-interrupted-first-update");
+        let core = CoreMetadataManager::from_core_dir(temp.path().join("core"));
+        let manager = MetadataManager::from_core(core);
+        manager.init_lock().unwrap();
+        manager.core.begin_update().unwrap();
+        assert_eq!(manager.rebuild_index(true).unwrap(), 0);
+        assert_eq!(manager.rebuild_index(false).unwrap(), 0);
+        manager.core.check_pending().unwrap();
+    }
+
+    #[test]
+    fn interrupted_removal_rebuilds_the_index_from_remaining_shards() {
+        let temp = TestDir::new("metadata-interrupted-removal");
+        let source = temp.path().join("save");
+        fs::write(&source, b"save").unwrap();
+        let manager = MetadataManager::from_core(CoreMetadataManager::from_core_dir(
+            temp.path().join("core"),
+        ));
+        manager
+            .update_metadata(MetadataHandler::collect_file(&source).unwrap())
+            .unwrap();
+        let canonical = fs::canonicalize(&source).unwrap();
+        manager.core.begin_update().unwrap();
+        assert!(
+            LocalMetadataManager::new(manager.core.resolve_shard(&canonical))
+                .remove(&canonical)
+                .unwrap()
+        );
+        assert!(matches!(
+            manager.find_metadata(&source),
+            Err(MetadataError::InterruptedUpdate { .. })
+        ));
+        assert_eq!(manager.rebuild_index(false).unwrap(), 0);
+        assert!(manager.find_metadata(&source).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_rebuild_preserves_the_interrupted_update_marker() {
+        let temp = TestDir::new("metadata-interrupted-corrupt");
+        let source = temp.path().join("save");
+        fs::write(&source, b"save").unwrap();
+        let core_dir = temp.path().join("core");
+        let manager =
+            MetadataManager::from_core(CoreMetadataManager::from_core_dir(core_dir.clone()));
+        manager
+            .update_metadata(MetadataHandler::collect_file(&source).unwrap())
+            .unwrap();
+        manager.core.begin_update().unwrap();
+        let shard = manager
+            .core
+            .resolve_shard(&fs::canonicalize(source).unwrap());
+        fs::write(shard, b"broken").unwrap();
+        assert!(matches!(
+            manager.rebuild_index(false),
+            Err(MetadataError::CorruptShard { .. })
+        ));
+        assert!(core_dir.join(".metadata.pending").exists());
+    }
+
+    #[test]
+    fn rebuild_does_not_replace_nonempty_index_if_shard_directory_is_missing() {
+        let temp = TestDir::new("metadata-rebuild-missing-shards");
+        let source = temp.path().join("save");
+        fs::write(&source, b"save").unwrap();
+        let core_dir = temp.path().join("core");
+        let manager =
+            MetadataManager::from_core(CoreMetadataManager::from_core_dir(core_dir.clone()));
+        manager
+            .update_metadata(MetadataHandler::collect_file(source).unwrap())
+            .unwrap();
+        let original = fs::read(core_dir.join("index.json")).unwrap();
+        fs::rename(core_dir.join("shards"), temp.path().join("saved-shards")).unwrap();
+        assert!(manager.rebuild_index(false).is_err());
+        assert_eq!(fs::read(core_dir.join("index.json")).unwrap(), original);
     }
 }

@@ -38,6 +38,50 @@ pub struct CoreMetadataManager {
 }
 
 impl CoreMetadataManager {
+    fn pending_path(&self) -> PathBuf {
+        self.index_path
+            .parent()
+            .expect("index has a parent")
+            .join(".metadata.pending")
+    }
+
+    pub(crate) fn check_pending(&self) -> Result<(), MetadataError> {
+        let path = self.pending_path();
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Err(MetadataError::InterruptedUpdate { path }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(MetadataError::io(
+                "inspect metadata transaction marker",
+                path,
+                e,
+            )),
+        }
+    }
+
+    pub(crate) fn begin_update(&self) -> Result<(), MetadataError> {
+        let path = self.pending_path();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| MetadataError::io("create metadata transaction marker", &path, e))?;
+        file.sync_all()
+            .map_err(|e| MetadataError::io("sync metadata transaction marker", path, e))
+    }
+
+    pub(crate) fn finish_update(&self) -> Result<(), MetadataError> {
+        let path = self.pending_path();
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(MetadataError::io(
+                "remove metadata transaction marker",
+                path,
+                e,
+            )),
+        }
+    }
+
     /// Lock a persistent coordination file. Never unlink it: processes that
     /// already opened it would otherwise lock a different inode from newcomers.
     pub(crate) fn lock(&self, create: bool) -> Result<fs::File, MetadataError> {
@@ -266,10 +310,32 @@ impl CoreMetadataManager {
     // Build the entire index before replacing the old one. Never silently skip
     // an unreadable or misplaced shard: that would turn recovery into data loss.
     pub fn rebuild_index(&self, dry_run: bool) -> Result<usize, MetadataError> {
-        let entries = fs::read_dir(&self.shards_dir).map_err(|e| {
-            MetadataError::io("read metadata shards directory", &self.shards_dir, e)
-        })?;
         let mut index = GlobalIndex::default();
+        let entries = match fs::read_dir(&self.shards_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Do not replace an index that references a missing shard
+                // directory (or an unreadable index) with an empty index.
+                if !self.load_index()?.map.is_empty() {
+                    return Err(MetadataError::io(
+                        "read metadata shards directory",
+                        &self.shards_dir,
+                        e,
+                    ));
+                }
+                if !dry_run {
+                    self.save_index(&index)?;
+                }
+                return Ok(0);
+            }
+            Err(e) => {
+                return Err(MetadataError::io(
+                    "read metadata shards directory",
+                    &self.shards_dir,
+                    e,
+                ));
+            }
+        };
         for entry in entries {
             let entry = entry
                 .map_err(|e| MetadataError::io("read metadata shard entry", &self.shards_dir, e))?;

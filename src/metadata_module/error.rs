@@ -32,6 +32,9 @@ pub enum MetadataError {
     #[error("Metadata index is missing at {path} while shards exist; run metadata-rebuild")]
     MissingIndex { path: PathBuf },
 
+    #[error("Interrupted metadata update at {path}; run metadata-rebuild before continuing")]
+    InterruptedUpdate { path: PathBuf },
+
     #[error("Corrupted shard data at {path}: {source}")]
     CorruptShard {
         path: PathBuf,
