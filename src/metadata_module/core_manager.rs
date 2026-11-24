@@ -70,6 +70,32 @@ impl CoreMetadataManager {
         let content = match fs::read_to_string(&self.index_path) {
             Ok(content) => content,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                match fs::read_dir(&self.shards_dir) {
+                    Ok(mut entries) => {
+                        // Any entry warrants recovery, including corrupt or unexpected
+                        // files: treating them as an empty store could hide data.
+                        if let Some(entry) = entries.next() {
+                            entry.map_err(|source| {
+                                MetadataError::io(
+                                    "read metadata shard entry",
+                                    &self.shards_dir,
+                                    source,
+                                )
+                            })?;
+                            return Err(MetadataError::MissingIndex {
+                                path: self.index_path.clone(),
+                            });
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(MetadataError::io(
+                            "read metadata shards directory",
+                            &self.shards_dir,
+                            source,
+                        ));
+                    }
+                }
                 return Ok(GlobalIndex::default());
             }
             Err(source) => {
@@ -256,17 +282,6 @@ impl CoreMetadataManager {
             self.save_index(&index)?;
         }
         Ok(count)
-    }
-
-    //Index Updating
-    pub fn update_index(
-        &self,
-        canonical_path: PathBuf,
-        shard_path: PathBuf,
-    ) -> Result<(), MetadataError> {
-        let mut index = self.load_index()?;
-        index.map.insert(canonical_path, shard_path);
-        self.save_index(&index)
     }
 }
 

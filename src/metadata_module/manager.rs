@@ -36,6 +36,10 @@ impl MetadataManager {
 
         let shard_path = self.core.resolve_shard(&canonical);
 
+        // Check the index before creating or modifying a shard. In particular,
+        // a missing index with existing shards requires explicit recovery.
+        let mut index = self.core.load_index()?;
+
         let local = LocalMetadataManager::new(shard_path.clone());
         let previous_shard = local.load()?;
         local.upsert(Metadata {
@@ -43,10 +47,8 @@ impl MetadataManager {
             ..metadata
         })?;
 
-        if let Err(err) = self
-            .core
-            .update_index(canonical.clone(), shard_path.clone())
-        {
+        index.map.insert(canonical, shard_path.clone());
+        if let Err(err) = self.core.save_index(&index) {
             return match local.save(&previous_shard) {
                 Ok(()) => Err(err),
                 Err(rollback) => Err(MetadataError::transaction_rollback(
@@ -209,5 +211,41 @@ mod tests {
             Err(MetadataError::CorruptShard { .. })
         ));
         assert_eq!(fs::read(index).unwrap(), original);
+    }
+
+    #[test]
+    fn missing_index_with_shards_requires_rebuild_before_an_update() {
+        let temp = TestDir::new("metadata-missing-index-recovery");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let core_dir = temp.path().join("core");
+        let manager =
+            MetadataManager::from_core(CoreMetadataManager::from_core_dir(core_dir.clone()));
+        manager
+            .update_metadata(MetadataHandler::collect_file(&first).unwrap())
+            .unwrap();
+        let shard = manager
+            .core
+            .resolve_shard(&fs::canonicalize(&first).unwrap());
+        let original = fs::read(&shard).unwrap();
+        fs::remove_file(core_dir.join("index.json")).unwrap();
+
+        assert!(matches!(
+            manager.find_metadata(&first),
+            Err(MetadataError::MissingIndex { .. })
+        ));
+        assert!(matches!(
+            manager.update_metadata(MetadataHandler::collect_file(&second).unwrap()),
+            Err(MetadataError::MissingIndex { .. })
+        ));
+        assert_eq!(fs::read(&shard).unwrap(), original);
+        assert_eq!(manager.rebuild_index(false).unwrap(), 1);
+        manager
+            .update_metadata(MetadataHandler::collect_file(&second).unwrap())
+            .unwrap();
+        assert!(manager.find_metadata(&first).unwrap().is_some());
+        assert!(manager.find_metadata(&second).unwrap().is_some());
     }
 }

@@ -29,6 +29,9 @@ pub enum MetadataError {
         source: serde_json::Error,
     },
 
+    #[error("Metadata index is missing at {path} while shards exist; run metadata-rebuild")]
+    MissingIndex { path: PathBuf },
+
     #[error("Corrupted shard data at {path}: {source}")]
     CorruptShard {
         path: PathBuf,
