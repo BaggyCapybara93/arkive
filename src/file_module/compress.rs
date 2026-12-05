@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -14,6 +14,8 @@ use crate::file_validation::handlers::{
 };
 
 use super::manager::FileManager;
+
+const ARCHIVE_COPY_BUFFER_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -351,7 +353,14 @@ fn append_zip_file(
     archive
         .start_file(zip_entry_name(archive_path)?, zip_options(source))
         .map_err(zip_error)?;
-    io::copy(&mut source_file, archive)?;
+    let mut buffer = [0u8; ARCHIVE_COPY_BUFFER_BYTES];
+    loop {
+        let count = source_file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        archive.write_all(&buffer[..count])?;
+    }
     Ok(())
 }
 
