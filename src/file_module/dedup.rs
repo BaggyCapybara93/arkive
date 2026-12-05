@@ -9,6 +9,8 @@ use crate::file_validation::hash::hash_file;
 use sha2::{Digest, Sha256};
 
 const SAMPLE_BYTES: usize = 4096;
+const MAX_SAMPLE_WORKERS: usize = 4;
+const MIN_SAMPLES_PER_WORKER: usize = 32;
 
 fn hex_digest(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -33,6 +35,38 @@ fn sample_fingerprint(path: &Path, size: u64) -> Result<String, FileManagerError
         hasher.update(sample);
     }
     Ok(hex_digest(hasher.finalize().as_slice()))
+}
+
+fn sample_fingerprints(files: &[PathBuf], size: u64) -> Result<Vec<String>, FileManagerError> {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = available
+        .min(MAX_SAMPLE_WORKERS)
+        .min((files.len() / MIN_SAMPLES_PER_WORKER).max(1));
+    if workers == 1 {
+        return files
+            .iter()
+            .map(|path| sample_fingerprint(path, size))
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in files.chunks(files.len().div_ceil(workers)) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|path| sample_fingerprint(path, size))
+                    .collect::<Result<Vec<_>, _>>()
+            }));
+        }
+        let mut results = Vec::with_capacity(files.len());
+        for handle in handles {
+            let chunk = handle.join().map_err(|_| {
+                FileManagerError::Io(std::io::Error::other("duplicate sampling worker panicked"))
+            })??;
+            results.extend(chunk);
+        }
+        Ok(results)
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -82,14 +116,13 @@ fn build_plan(
         }
         files.sort();
         let mut sample_groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for path in files {
-            // Sampling tiny files reads nearly all their contents and then the
-            // full hash rereads them. Hash these directly in one pass.
-            let fingerprint = if size <= (SAMPLE_BYTES * 2) as u64 {
-                String::new()
-            } else {
-                sample_fingerprint(&path, size)?
-            };
+        // Tiny files are fully hashed directly instead of reading them twice.
+        let fingerprints = if size <= (SAMPLE_BYTES * 2) as u64 {
+            vec![String::new(); files.len()]
+        } else {
+            sample_fingerprints(&files, size)?
+        };
+        for (path, fingerprint) in files.into_iter().zip(fingerprints) {
             sample_groups.entry(fingerprint).or_default().push(path);
             if let Some(bar) = &progress {
                 bar.inc(1);
@@ -156,6 +189,25 @@ mod tests {
     use super::FileManager;
     use crate::settings::Settings;
     use crate::test::TestDir;
+
+    #[test]
+    fn sample_batch_preserves_order_and_reports_read_errors() {
+        use super::{sample_fingerprint, sample_fingerprints};
+        let temp = TestDir::new("dedup-parallel-samples");
+        let mut files = Vec::new();
+        for index in 0..128 {
+            let path = temp.path().join(format!("{index:03}"));
+            std::fs::write(&path, vec![index as u8; 12_000]).unwrap();
+            files.push(path);
+        }
+        let expected: Vec<_> = files
+            .iter()
+            .map(|path| sample_fingerprint(path, 12_000).unwrap())
+            .collect();
+        assert_eq!(sample_fingerprints(&files, 12_000).unwrap(), expected);
+        std::fs::remove_file(&files[64]).unwrap();
+        assert!(sample_fingerprints(&files, 12_000).is_err());
+    }
 
     #[test]
     fn plan_hashes_only_shared_sizes_and_selects_paths_deterministically() {
