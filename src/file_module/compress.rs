@@ -270,8 +270,45 @@ fn zip_error(error: zip::result::ZipError) -> FileManagerError {
     FileManagerError::InvalidInput(format!("ZIP archive error: {error}"))
 }
 
-fn zip_options() -> zip::write::SimpleFileOptions {
-    zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)
+fn zip_options(source: &Path) -> zip::write::SimpleFileOptions {
+    let extension = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let method = if matches!(
+        extension.as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "mp4"
+            | "m4v"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "mp3"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "flac"
+            | "zip"
+            | "gz"
+            | "zst"
+            | "lz4"
+            | "xz"
+            | "bz2"
+            | "7z"
+            | "rar"
+            | "pdf"
+    ) {
+        zip::CompressionMethod::Stored
+    } else {
+        zip::CompressionMethod::Deflated
+    };
+    zip::write::SimpleFileOptions::default().compression_method(method)
 }
 
 fn zip_entry_name(path: &Path) -> Result<String, FileManagerError> {
@@ -310,7 +347,7 @@ fn append_zip_file(
 ) -> Result<(), FileManagerError> {
     let mut source_file = fs::File::open(source)?;
     archive
-        .start_file(zip_entry_name(archive_path)?, zip_options())
+        .start_file(zip_entry_name(archive_path)?, zip_options(source))
         .map_err(zip_error)?;
     io::copy(&mut source_file, archive)?;
     Ok(())
@@ -324,7 +361,10 @@ fn append_zip_directory_filtered(
     stats: &mut IgnoreStats,
 ) -> Result<(), FileManagerError> {
     archive
-        .add_directory(format!("{}/", zip_entry_name(archive_path)?), zip_options())
+        .add_directory(
+            format!("{}/", zip_entry_name(archive_path)?),
+            zip_options(source),
+        )
         .map_err(zip_error)?;
 
     for entry in fs::read_dir(source)? {
@@ -415,6 +455,28 @@ mod tests {
     fn archive_formats_parse() {
         assert_eq!("tar".parse::<ArchiveFormat>().unwrap(), ArchiveFormat::Tar);
         assert_eq!("zip".parse::<ArchiveFormat>().unwrap(), ArchiveFormat::Zip);
+    }
+
+    #[test]
+    fn zip_compression_stores_known_precompressed_formats() {
+        let temp = TestDir::new("zip-compression-heuristics");
+        let source = temp.path().join("bundle");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("photo.PNG"), b"already compressed").unwrap();
+        std::fs::write(source.join("notes.txt"), b"plain text").unwrap();
+        let destination = temp.path().join("bundle.zip");
+        FileManager::new(&source, &destination, &Settings::default())
+            .compress_zip_path(false)
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(File::open(destination).unwrap()).unwrap();
+        assert_eq!(
+            archive.by_name("bundle/photo.PNG").unwrap().compression(),
+            zip::CompressionMethod::Stored
+        );
+        assert_eq!(
+            archive.by_name("bundle/notes.txt").unwrap().compression(),
+            zip::CompressionMethod::Deflated
+        );
     }
 
     #[test]

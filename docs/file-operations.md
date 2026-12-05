@@ -57,7 +57,10 @@ but is generally slower than LZ4 or Zstandard.
 Use `--format zip` to create a Deflate-compressed `.zip` archive instead. ZIP is
 a separate container format, so it cannot be combined with `--method`. ZIP
 creation accepts regular files and directories, but rejects symbolic links to
-avoid portability surprises.
+avoid portability surprises. Known pre-compressed formats such as JPEG, PNG,
+MP4, WebM, ZIP, and PDF are stored directly inside ZIP archives; other files use
+Deflate. Tar compression remains stream-wide and therefore applies to every
+entry.
 
 ```bash
 arkive compress data/ backup/data.tar.gz
