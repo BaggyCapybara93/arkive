@@ -28,20 +28,6 @@ use crate::file_module::ops::{
 };
 use crate::file_validation::handlers::{ensure_not_nested, valid_directory, validate_hash};
 
-/// Count every file and directory entry in a tree, so we can set an accurate
-/// total on the progress bar ONCE before copying starts.
-fn count_entries(src: &Path) -> Result<u64, FileManagerError> {
-    let mut count = 0u64;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        count += 1; // count this entry itself (file or dir)
-        if entry.file_type()?.is_dir() {
-            count += count_entries(&entry.path())?;
-        }
-    }
-    Ok(count)
-}
-
 /// Recursively copy a directory and its contents to the destination.
 pub fn copy_dir_recursive(
     src: &Path,
@@ -472,13 +458,9 @@ impl<'a> FileManager<'a> {
 
             let dest_dir = actual_destination.clone();
 
-            // Count the ENTIRE tree once, up front, so the bar's total is
-            // accurate for the whole operation, not just the top-level folder.
-            let total_entries = count_entries(src)?;
-            let progress = Some(FileManager::create_progress_bar(
-                total_entries.max(1),
-                "Copying directory",
-            ));
+            // Avoid a separate full-tree scan just to compute a progress total.
+            // The copy walk increments the spinner as entries are installed.
+            let progress = Some(FileManager::create_spinner("Copying directory"));
 
             copy_dir_recursive_filtered(
                 src,
