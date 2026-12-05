@@ -18,7 +18,7 @@ use crate::error::AppError;
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn mode(bits: u16) -> Mode {
-    Mode::from_bits_truncate(bits)
+    Mode::from_bits_truncate(bits as _)
 }
 fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
