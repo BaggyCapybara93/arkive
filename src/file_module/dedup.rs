@@ -10,6 +10,16 @@ use sha2::{Digest, Sha256};
 
 const SAMPLE_BYTES: usize = 4096;
 
+fn hex_digest(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
 fn sample_fingerprint(path: &Path, size: u64) -> Result<String, FileManagerError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -22,11 +32,7 @@ fn sample_fingerprint(path: &Path, size: u64) -> Result<String, FileManagerError
         file.read_exact(&mut sample)?;
         hasher.update(sample);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex_digest(hasher.finalize().as_slice()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
