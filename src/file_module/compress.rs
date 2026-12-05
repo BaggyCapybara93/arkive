@@ -113,6 +113,7 @@ impl<'a> FileManager<'a> {
         matcher: Option<&IgnoreMatcher>,
     ) -> Result<(std::path::PathBuf, IgnoreStats), FileManagerError> {
         let _guard = self.acquire_lock();
+        let matcher = matcher.filter(|matcher| !matcher.is_empty());
         let mut ignore_stats = IgnoreStats::default();
         let src = self.file_path.as_path();
         let dst = self.file_dest.as_path();
@@ -189,6 +190,7 @@ impl<'a> FileManager<'a> {
         matcher: Option<&IgnoreMatcher>,
     ) -> Result<(std::path::PathBuf, IgnoreStats), FileManagerError> {
         let _guard = self.acquire_lock();
+        let matcher = matcher.filter(|matcher| !matcher.is_empty());
         let mut ignore_stats = IgnoreStats::default();
         let src = self.file_path.as_path();
         let dst = self.file_dest.as_path();
@@ -376,10 +378,13 @@ fn append_zip_directory_filtered(
                 "ZIP source must not contain symbolic links: {path:?}"
             )));
         }
-        let metadata = entry.metadata()?;
-        if matcher
-            .is_some_and(|matcher| matcher.is_excluded(&path, file_type.is_dir(), metadata.len()))
-        {
+        let excluded = if let Some(matcher) = matcher {
+            let metadata = entry.metadata()?;
+            matcher.is_excluded(&path, file_type.is_dir(), metadata.len())
+        } else {
+            false
+        };
+        if excluded {
             stats.record(&path)?;
             continue;
         }
@@ -409,10 +414,13 @@ fn append_directory_filtered<W: Write>(
         let entry = entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
-        let metadata = entry.metadata()?;
-        if matcher
-            .is_some_and(|matcher| matcher.is_excluded(&path, file_type.is_dir(), metadata.len()))
-        {
+        let excluded = if let Some(matcher) = matcher {
+            let metadata = entry.metadata()?;
+            matcher.is_excluded(&path, file_type.is_dir(), metadata.len())
+        } else {
+            false
+        };
+        if excluded {
             stats.record(&path)?;
             continue;
         }

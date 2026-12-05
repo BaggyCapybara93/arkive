@@ -93,7 +93,14 @@ impl IgnoreMatcher {
         self.decision(path, is_dir, size).0
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
     pub fn decision(&self, path: &Path, is_dir: bool, size: u64) -> (bool, Option<&str>) {
+        if self.is_empty() {
+            return (false, None);
+        }
         let relative = path.strip_prefix(&self.root).unwrap_or(path);
         let value = relative.to_string_lossy().replace('\\', "/");
         let mut excluded = false;
