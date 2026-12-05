@@ -447,10 +447,25 @@ fn regular_file(path: &Path) -> Result<fs::Metadata, AppError> {
     Ok(metadata)
 }
 
+#[cfg(unix)]
+fn open_snapshot_file(path: &Path) -> Result<File, AppError> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = open(path, flags, Mode::empty())
+        .map(File::from)
+        .map_err(std::io::Error::from);
+    io_at(file, "open snapshot file", path)
+}
+
+#[cfg(not(unix))]
+fn open_snapshot_file(path: &Path) -> Result<File, AppError> {
+    io_at(File::open(path), "open snapshot file", path)
+}
+
 /// Stream files to keep memory bounded, optionally capturing the bytes in staging.
 fn hash_file(path: &Path, mut output: Option<&mut File>) -> Result<(String, u64), AppError> {
     regular_file(path)?;
-    let mut file = io_at(File::open(path), "open snapshot file", path)?;
+    let mut file = open_snapshot_file(path)?;
     let before = file.metadata()?;
     if !before.is_file() {
         return Err(invalid(format!(

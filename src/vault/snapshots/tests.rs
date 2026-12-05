@@ -609,6 +609,19 @@ fn source_changes_are_detected_including_added_and_removed_empty_directories() {
     assert!(ensure_unchanged(&saves, &expected).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn snapshot_open_rejects_final_component_symlink() {
+    use std::os::unix::fs::symlink;
+    let (_temp, _vault, saves) = setup("snapshot-open-symlink");
+    let source = saves.join("save");
+    let link = saves.join("link");
+    fs::write(&source, b"save").unwrap();
+    symlink(&source, &link).unwrap();
+    assert!(open_snapshot_file(&link).is_err());
+    assert_eq!(hash_file(&source, None).unwrap().1, 4);
+}
+
 #[test]
 fn scan_hashes_many_files_in_sorted_order_and_detects_changes() {
     let (_temp, _vault, saves) = setup("snapshot-parallel-scan");
