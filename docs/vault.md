@@ -170,12 +170,16 @@ after reviewing the result.
 ```bash
 arkive --dry-run vault prune /mnt/saves/arkive --keep-last 20
 arkive vault prune /mnt/saves/arkive --keep-last 20
+arkive --dry-run vault prune /mnt/saves/arkive --keep-last 5 --older-than-days 90
 arkive vault prune /mnt/saves/arkive --keep-last 20 --protect SNAPSHOT_ID
 arkive vault prune /mnt/saves/arkive --keep-last 20 --json
 ```
 
 The command validates the complete vault before planning deletions, holds the
-vault lock while pruning, and deletes snapshots oldest-first. A protected ID
+vault lock while pruning, and deletes snapshots oldest-first. `--older-than-days`
+adds an age cutoff: snapshots older than that many days are removed, except the
+newest `--keep-last` snapshots and explicitly protected IDs. This lets you keep
+a recent baseline while limiting older history by age. A protected ID
 must refer to an existing snapshot. Use the dry-run to inspect the exact
 removal list before writing changes.
 

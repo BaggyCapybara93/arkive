@@ -1241,6 +1241,7 @@ struct PruneReport {
     vault: String,
     dry_run: bool,
     keep_last: usize,
+    older_than_days: Option<u64>,
     protected: Vec<String>,
     retained: usize,
     removed: Vec<PrunedSnapshot>,
@@ -1255,6 +1256,7 @@ fn prune_plan(
     root: &Path,
     snapshots: &[Snapshot],
     keep_last: usize,
+    older_than_days: Option<u64>,
     protected: &[String],
     dry_run: bool,
 ) -> Result<PrunePlan, AppError> {
@@ -1285,10 +1287,15 @@ fn prune_plan(
         .map(|snapshot| snapshot.id.as_str())
         .chain(protected_ids.iter().map(String::as_str))
         .collect();
+    let cutoff = older_than_days
+        .map(|days| Utc::now() - chrono::Duration::days(days.min(i64::MAX as u64) as i64));
     let removed: Vec<_> = snapshots
         .iter()
         .rev()
-        .filter(|snapshot| !retained_ids.contains(snapshot.id.as_str()))
+        .filter(|snapshot| {
+            !retained_ids.contains(snapshot.id.as_str())
+                && (cutoff.is_none_or(|cutoff| snapshot.manifest.created_at < cutoff))
+        })
         .map(|snapshot| PrunedSnapshot {
             id: snapshot.id.clone(),
             created_at: snapshot.manifest.created_at,
@@ -1301,6 +1308,7 @@ fn prune_plan(
             vault: root.display().to_string(),
             dry_run,
             keep_last,
+            older_than_days,
             protected: protected_ids.into_iter().collect(),
             retained: snapshots.len() - removed.len(),
             removed,
@@ -1347,6 +1355,7 @@ fn print_prune(report: &PruneReport, json: bool) -> Result<(), AppError> {
 pub fn prune(
     path: &Path,
     keep_last: usize,
+    older_than_days: Option<u64>,
     protected: &[String],
     dry_run: bool,
     json: bool,
@@ -1356,7 +1365,14 @@ pub fn prune(
         super::ensure_unlocked(&root)?;
         let audit = audit(&root)?;
         require_auditable(&audit)?;
-        let plan = prune_plan(&root, &history(&root)?, keep_last, protected, true)?;
+        let plan = prune_plan(
+            &root,
+            &history(&root)?,
+            keep_last,
+            older_than_days,
+            protected,
+            true,
+        )?;
         return print_prune(&plan.report, json);
     }
 
@@ -1367,7 +1383,14 @@ pub fn prune(
         let audit = audit(&root)?;
         require_auditable(&audit)?;
         let snapshots = history(&root)?;
-        let plan = prune_plan(&root, &snapshots, keep_last, protected, false)?;
+        let plan = prune_plan(
+            &root,
+            &snapshots,
+            keep_last,
+            older_than_days,
+            protected,
+            false,
+        )?;
 
         for snapshot in &plan.report.removed {
             let directory = root.join(CONTROL).join("snapshots").join(&snapshot.id);

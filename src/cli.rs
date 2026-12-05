@@ -376,6 +376,9 @@ pub enum VaultCommand {
         /// Retain at least this many newest snapshots
         #[arg(long)]
         keep_last: usize,
+        /// Also remove snapshots older than this many days, except the newest --keep-last
+        #[arg(long)]
+        older_than_days: Option<u64>,
         /// Retain a snapshot by its full ID; may be repeated
         #[arg(long = "protect")]
         protected: Vec<String>,
@@ -962,11 +965,17 @@ pub fn cli_handler(
             VaultCommand::Prune {
                 path,
                 keep_last,
+                older_than_days,
                 protected,
                 json,
-            } => {
-                crate::vault::snapshots::prune(&path, keep_last, &protected, settings.dry_run, json)
-            }
+            } => crate::vault::snapshots::prune(
+                &path,
+                keep_last,
+                older_than_days,
+                &protected,
+                settings.dry_run,
+                json,
+            ),
             VaultCommand::Quota { command } => match command {
                 QuotaCommand::Set {
                     path,

@@ -186,6 +186,7 @@ fn prune_keeps_newest_snapshots_and_explicitly_protected_history() {
         &vault,
         &snapshots,
         2,
+        None,
         std::slice::from_ref(&protected),
         true,
     )
@@ -194,7 +195,15 @@ fn prune_keeps_newest_snapshots_and_explicitly_protected_history() {
     assert_eq!(plan.report.removed[0].id, expected_removed);
     assert_eq!(plan.report.retained, 3);
 
-    prune(&vault, 2, std::slice::from_ref(&protected), false, false).unwrap();
+    prune(
+        &vault,
+        2,
+        None,
+        std::slice::from_ref(&protected),
+        false,
+        false,
+    )
+    .unwrap();
     assert_eq!(count(&vault, "snapshots"), 3);
     assert!(
         vault
@@ -216,6 +225,23 @@ fn prune_keeps_newest_snapshots_and_explicitly_protected_history() {
 }
 
 #[test]
+fn prune_age_removes_only_old_snapshots_beyond_recent_and_protected_retention() {
+    let (_temp, vault, saves) = setup("snapshot-prune-age");
+    for value in ["oldest", "recent", "newest"] {
+        fs::write(saves.join("save.dat"), value).unwrap();
+        create(&vault, &saves, Some(value.into()), false).unwrap();
+    }
+    let mut snapshots = history(&vault).unwrap();
+    let protected = snapshots[1].id.clone();
+    snapshots[1].manifest.created_at = Utc::now() - chrono::Duration::days(10);
+    let plan = prune_plan(&vault, &snapshots, 1, Some(5), &[protected], true).unwrap();
+    assert_eq!(plan.report.removed.len(), 0);
+    let plan = prune_plan(&vault, &snapshots, 1, Some(5), &[], true).unwrap();
+    assert_eq!(plan.report.removed.len(), 1);
+    assert_eq!(plan.report.removed[0].id, snapshots[1].id);
+}
+
+#[test]
 fn prune_dry_run_does_not_delete_snapshots() {
     let (_temp, vault, saves) = setup("snapshot-prune-dry-run");
     for value in ["one", "two", "three"] {
@@ -224,7 +250,7 @@ fn prune_dry_run_does_not_delete_snapshots() {
     }
     let before = history(&vault).unwrap();
 
-    prune(&vault, 1, &[], true, false).unwrap();
+    prune(&vault, 1, None, &[], true, false).unwrap();
 
     assert_eq!(history(&vault).unwrap().len(), before.len());
 }
@@ -235,9 +261,9 @@ fn prune_rejects_invalid_or_unknown_protection_requests() {
     fs::write(saves.join("save.dat"), b"save").unwrap();
     create(&vault, &saves, None, false).unwrap();
 
-    assert!(prune(&vault, 0, &[], true, false).is_err());
-    assert!(prune(&vault, 1, &["invalid".into()], true, false).is_err());
-    assert!(prune(&vault, 1, &["a".repeat(64)], true, false).is_err());
+    assert!(prune(&vault, 0, None, &[], true, false).is_err());
+    assert!(prune(&vault, 1, None, &["invalid".into()], true, false).is_err());
+    assert!(prune(&vault, 1, None, &["a".repeat(64)], true, false).is_err());
 }
 
 #[test]
