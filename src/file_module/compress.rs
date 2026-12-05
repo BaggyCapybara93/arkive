@@ -355,7 +355,11 @@ fn append_zip_file(
         .map_err(zip_error)?;
     let mut buffer = [0u8; ARCHIVE_COPY_BUFFER_BYTES];
     loop {
-        let count = source_file.read(&mut buffer)?;
+        let count = match source_file.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
         if count == 0 {
             break;
         }
