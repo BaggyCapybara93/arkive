@@ -10,11 +10,13 @@ use crate::file_module::error::FileManagerError;
 use crate::file_module::ops::{create_temp_dir_sibling, create_temp_file_sibling, move_no_replace};
 use crate::settings::Settings;
 
+const TRASH_VERIFY_BUFFER_BYTES: usize = 128 * 1024;
+
 fn verify_file_copy(source: &Path, copied: &Path) -> Result<(), FileManagerError> {
     let mut source = File::open(source)?;
     let mut copied = File::open(copied)?;
-    let mut source_buffer = [0u8; 64 * 1024];
-    let mut copied_buffer = [0u8; 64 * 1024];
+    let mut source_buffer = [0u8; TRASH_VERIFY_BUFFER_BYTES];
+    let mut copied_buffer = [0u8; TRASH_VERIFY_BUFFER_BYTES];
 
     loop {
         let count = source.read(&mut source_buffer)?;
