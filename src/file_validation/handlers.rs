@@ -1,6 +1,5 @@
 use crate::file_module::FileManagerError;
 use crate::file_module::compress::CompressionMethod;
-use crate::file_validation::hash::hash_file;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
@@ -171,22 +170,6 @@ pub fn valid_directory(path: &Path) -> Result<(), FileManagerError> {
             "Path {:?} is not a directory",
             path
         )));
-    }
-
-    Ok(())
-}
-
-pub fn validate_hash(src: &Path, dst: &Path) -> Result<(), FileManagerError> {
-    let src_hash = hash_file(src.to_str().ok_or(FileManagerError::InvalidInput(
-        "Source path is not valid UTF‑8".into(),
-    ))?)?;
-
-    let dst_hash = hash_file(dst.to_str().ok_or(FileManagerError::InvalidInput(
-        "Destination path is not valid UTF‑8".into(),
-    ))?)?;
-
-    if src_hash != dst_hash {
-        return Err(FileManagerError::HashMismatch);
     }
 
     Ok(())

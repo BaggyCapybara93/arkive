@@ -3,9 +3,10 @@ use std::path::Path;
 
 #[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::fs::{File, OpenOptions};
-#[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -14,7 +15,6 @@ use std::os::unix::ffi::OsStrExt;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
 #[cfg(unix)]
 use rustix::io::Errno;
-#[cfg(unix)]
 use sha2::{Digest, Sha256};
 
 use indicatif::ProgressBar;
@@ -26,7 +26,7 @@ use crate::file_module::manager::FileManager;
 use crate::file_module::ops::{
     create_temp_dir_sibling, create_temp_file_sibling, restore_displaced_after_failed_install,
 };
-use crate::file_validation::handlers::{ensure_not_nested, valid_directory, validate_hash};
+use crate::file_validation::handlers::{ensure_not_nested, valid_directory};
 
 /// Recursively copy a directory and its contents to the destination.
 pub fn copy_dir_recursive(
@@ -368,8 +368,37 @@ fn copy_open_file(src: &mut File, dst: &Path, verify: bool) -> Result<(), FileMa
 fn copy_file_verified(src: &Path, dst: &Path) -> Result<(), FileManagerError> {
     let staging = create_temp_file_sibling(dst)?;
     let result = (|| {
-        fs::copy(src, &staging)?;
-        validate_hash(src, &staging)?;
+        let mut input = fs::File::open(src)?;
+        let permissions = input.metadata()?.permissions();
+        let mut output = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&staging)?;
+        let mut source_hash = Sha256::new();
+        let mut buffer = [0u8; 128 * 1024];
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            output.write_all(&buffer[..read])?;
+            source_hash.update(&buffer[..read]);
+        }
+        output.sync_all()?;
+        drop(output);
+        fs::set_permissions(&staging, permissions)?;
+        let mut copied = fs::File::open(&staging)?;
+        let mut copied_hash = Sha256::new();
+        loop {
+            let read = copied.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            copied_hash.update(&buffer[..read]);
+        }
+        if source_hash.finalize() != copied_hash.finalize() {
+            return Err(FileManagerError::HashMismatch);
+        }
         fs::rename(&staging, dst)?;
         Ok(())
     })();
