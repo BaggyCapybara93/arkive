@@ -20,6 +20,7 @@ const VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
+const SNAPSHOT_IO_BUFFER_BYTES: usize = 128 * 1024;
 const QUOTA_FILE: &str = "quota.json";
 const QUOTA_FORMAT: &str = "arkive-quota";
 const QUOTA_VERSION: u32 = 1;
@@ -456,7 +457,7 @@ fn hash_file(path: &Path, mut output: Option<&mut File>) -> Result<(String, u64)
     }
     let mut hasher = Sha256::new();
     let mut size = 0u64;
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = [0; SNAPSHOT_IO_BUFFER_BYTES];
     loop {
         let count = io_at(file.read(&mut buffer), "read snapshot file", path)?;
         if count == 0 {
