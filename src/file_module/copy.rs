@@ -317,6 +317,23 @@ fn copy_open_directory_contents(
 
 #[cfg(unix)]
 fn copy_open_file(src: &mut File, dst: &Path, verify: bool) -> Result<(), FileManagerError> {
+    // Existing destination files are copied into a private staging tree before
+    // the new source is merged. On Apple filesystems a copy-on-write clone
+    // avoids reading and rewriting their contents. The source is already open
+    // without following links. Unsupported filesystems use the ordinary copy.
+    #[cfg(target_vendor = "apple")]
+    if !verify
+        && rustix::fs::fclonefileat(
+            &*src,
+            rustix::fs::CWD,
+            dst,
+            rustix::fs::CloneFlags::NOOWNERCOPY,
+        )
+        .is_ok()
+    {
+        fs::set_permissions(dst, src.metadata()?.permissions())?;
+        return Ok(());
+    }
     let target = if verify {
         create_temp_file_sibling(dst)?
     } else {
@@ -703,6 +720,23 @@ mod tests {
             std::fs::read(destination.join("nested/child.txt")).unwrap(),
             b"child"
         );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn staged_existing_file_is_independent_and_existing_target_falls_back() {
+        let temp = TestDir::new("copy-staging-clone");
+        let original = temp.path().join("original");
+        let staged = temp.path().join("staged");
+        std::fs::write(&original, b"original contents").unwrap();
+        let mut source = std::fs::File::open(&original).unwrap();
+        super::copy_open_file(&mut source, &staged, false).unwrap();
+        std::fs::write(&staged, b"changed").unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), b"original contents");
+
+        let mut source = std::fs::File::open(&original).unwrap();
+        super::copy_open_file(&mut source, &staged, false).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"original contents");
     }
 
     #[test]
