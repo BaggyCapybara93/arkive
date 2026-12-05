@@ -28,6 +28,8 @@ use crate::file_module::ops::{
 };
 use crate::file_validation::handlers::{ensure_not_nested, valid_directory};
 
+const COPY_BUFFER_BYTES: usize = 128 * 1024;
+
 /// Recursively copy a directory and its contents to the destination.
 pub fn copy_dir_recursive(
     src: &Path,
@@ -327,7 +329,7 @@ fn copy_open_file(src: &mut File, dst: &Path, verify: bool) -> Result<(), FileMa
             .truncate(true)
             .open(&target)?;
         let mut source_hash = Sha256::new();
-        let mut buffer = [0u8; 8192];
+        let mut buffer = [0u8; COPY_BUFFER_BYTES];
         loop {
             let read = src.read(&mut buffer)?;
             if read == 0 {
@@ -375,7 +377,7 @@ fn copy_file_verified(src: &Path, dst: &Path) -> Result<(), FileManagerError> {
             .truncate(true)
             .open(&staging)?;
         let mut source_hash = Sha256::new();
-        let mut buffer = [0u8; 128 * 1024];
+        let mut buffer = [0u8; COPY_BUFFER_BYTES];
         loop {
             let read = input.read(&mut buffer)?;
             if read == 0 {
