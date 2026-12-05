@@ -15,12 +15,12 @@ fn sample_fingerprint(path: &Path, size: u64) -> Result<String, FileManagerError
     let mut hasher = Sha256::new();
     hasher.update(size.to_le_bytes());
     let mut sample = [0u8; SAMPLE_BYTES];
-    let first = file.read(&mut sample)?;
-    hasher.update(&sample[..first]);
+    file.read_exact(&mut sample)?;
+    hasher.update(sample);
     if size > SAMPLE_BYTES as u64 {
         file.seek(SeekFrom::End(-(SAMPLE_BYTES as i64)))?;
-        let last = file.read(&mut sample)?;
-        hasher.update(&sample[..last]);
+        file.read_exact(&mut sample)?;
+        hasher.update(sample);
     }
     Ok(hasher
         .finalize()
