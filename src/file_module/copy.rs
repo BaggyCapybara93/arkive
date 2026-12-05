@@ -371,13 +371,15 @@ fn copy_file_verified(src: &Path, dst: &Path) -> Result<(), FileManagerError> {
     let staging = create_temp_file_sibling(dst)?;
     let result = (|| {
         let mut input = fs::File::open(src)?;
-        let permissions = input.metadata()?.permissions();
+        let before = input.metadata()?;
+        let permissions = before.permissions();
         let mut output = OpenOptions::new()
             .write(true)
             .truncate(true)
             .open(&staging)?;
         let mut source_hash = Sha256::new();
         let mut buffer = [0u8; COPY_BUFFER_BYTES];
+        let mut copied_bytes = 0u64;
         loop {
             let read = input.read(&mut buffer)?;
             if read == 0 {
@@ -385,6 +387,18 @@ fn copy_file_verified(src: &Path, dst: &Path) -> Result<(), FileManagerError> {
             }
             output.write_all(&buffer[..read])?;
             source_hash.update(&buffer[..read]);
+            copied_bytes = copied_bytes
+                .checked_add(read as u64)
+                .ok_or_else(|| std::io::Error::other("source file size overflow"))?;
+        }
+        let after = input.metadata()?;
+        if before.len() != copied_bytes
+            || after.len() != copied_bytes
+            || before.modified()? != after.modified()?
+        {
+            return Err(FileManagerError::InvalidInput(format!(
+                "Source changed while copying {src:?}"
+            )));
         }
         output.sync_all()?;
         drop(output);
