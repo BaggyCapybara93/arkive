@@ -1,12 +1,11 @@
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 
 const HASH_BUFFER_BYTES: usize = 128 * 1024;
 
 pub fn hash_file(path: &str) -> std::io::Result<String> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let mut reader = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; HASH_BUFFER_BYTES];
 
