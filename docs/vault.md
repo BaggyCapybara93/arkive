@@ -208,6 +208,12 @@ acknowledgement, and writes nothing.
 
 ## Compare a live source
 
+Snapshot capture and live comparisons hash independent files using up to four
+workers when the source contains enough files. This can improve throughput on
+SSDs and network storage; on some disks or shares, concurrent reads may be
+slower. Every file is still hashed and snapshot capture repeats its source
+scan before publishing the manifest.
+
 `vault diff` scans and hashes a current save file or directory, then reports
 added, modified, removed, and file/directory type changes relative to a
 selected snapshot. `vault status` performs the same comparison against the

@@ -610,6 +610,34 @@ fn source_changes_are_detected_including_added_and_removed_empty_directories() {
 }
 
 #[test]
+fn scan_hashes_many_files_in_sorted_order_and_detects_changes() {
+    let (_temp, _vault, saves) = setup("snapshot-parallel-scan");
+    for index in 0..40 {
+        fs::write(
+            saves.join(format!("save-{index:03}")),
+            vec![index as u8; 8192],
+        )
+        .unwrap();
+    }
+    let entries = scan(&saves).unwrap();
+    assert_eq!(entries.len(), 41);
+    for index in 0..40 {
+        let path = format!("save-{index:03}");
+        let (hash, size) = hash_file(&saves.join(&path), None).unwrap();
+        assert_eq!(
+            entries[index + 1],
+            Entry::File {
+                path,
+                sha256: hash,
+                size
+            }
+        );
+    }
+    fs::write(saves.join("save-020"), b"changed").unwrap();
+    assert!(ensure_unchanged(&saves, &entries).is_err());
+}
+
+#[test]
 fn interrupted_object_capture_is_cleaned_and_never_published() {
     let (_temp, vault, saves) = setup("snapshot-changed-capture");
     let source = saves.join("save");

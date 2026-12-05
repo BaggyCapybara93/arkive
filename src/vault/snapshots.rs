@@ -21,6 +21,8 @@ const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
 const SNAPSHOT_IO_BUFFER_BYTES: usize = 128 * 1024;
+const MAX_SCAN_WORKERS: usize = 4;
+const MIN_FILES_PER_SCAN_WORKER: usize = 4;
 const QUOTA_FILE: &str = "quota.json";
 const QUOTA_FORMAT: &str = "arkive-quota";
 const QUOTA_VERSION: u32 = 1;
@@ -488,6 +490,41 @@ fn scan(source: &Path) -> Result<Vec<Entry>, AppError> {
     let mut entries = Vec::new();
     scan_entry(source, "", 0, &mut entries)?;
     entries.sort_by(|left, right| left.path().cmp(right.path()));
+    let file_count = entries
+        .iter()
+        .filter(|entry| matches!(entry, Entry::File { .. }))
+        .count();
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = available
+        .min(MAX_SCAN_WORKERS)
+        .min((file_count / MIN_FILES_PER_SCAN_WORKER).max(1));
+    let chunk_size = entries.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| -> Result<(), AppError> {
+        let handles: Vec<_> = entries
+            .chunks_mut(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || -> Result<(), AppError> {
+                    for entry in chunk {
+                        if let Entry::File { path, sha256, size } = entry {
+                            let full_path = if path.is_empty() {
+                                source.to_path_buf()
+                            } else {
+                                source.join(path.as_str())
+                            };
+                            (*sha256, *size) = hash_file(&full_path, None)?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| invalid("Snapshot hash worker panicked"))??;
+        }
+        Ok(())
+    })?;
     Ok(entries)
 }
 
@@ -529,11 +566,10 @@ fn scan_entry(
             scan_entry(source, &relative, depth + 1, entries)?;
         }
     } else if metadata.is_file() {
-        let (sha256, size) = hash_file(path, None)?;
         entries.push(Entry::File {
             path: relative.into(),
-            sha256,
-            size,
+            sha256: String::new(),
+            size: 0,
         });
     } else {
         return Err(invalid(format!(
