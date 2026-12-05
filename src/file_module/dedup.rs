@@ -1,10 +1,33 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::file_module::error::FileManagerError;
 use crate::file_module::manager::FileManager;
 use crate::file_validation::hash::hash_file;
+use sha2::{Digest, Sha256};
+
+const SAMPLE_BYTES: usize = 4096;
+
+fn sample_fingerprint(path: &Path, size: u64) -> Result<String, FileManagerError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+    let mut sample = [0u8; SAMPLE_BYTES];
+    let first = file.read(&mut sample)?;
+    hasher.update(&sample[..first]);
+    if size > SAMPLE_BYTES as u64 {
+        file.seek(SeekFrom::End(-(SAMPLE_BYTES as i64)))?;
+        let last = file.read(&mut sample)?;
+        hasher.update(&sample[..last]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Removal {
@@ -52,20 +75,33 @@ fn build_plan(
             continue;
         }
         files.sort();
-        let mut seen: HashMap<String, PathBuf> = HashMap::new();
+        let mut sample_groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
         for path in files {
-            let digest = hash(&path)?;
-            if let Some(retained) = seen.get(&digest) {
-                plan.push(Removal {
-                    path,
-                    retained: retained.clone(),
-                    size,
-                });
+            // Sampling tiny files reads nearly all their contents and then the
+            // full hash rereads them. Hash these directly in one pass.
+            let fingerprint = if size <= (SAMPLE_BYTES * 2) as u64 {
+                String::new()
             } else {
-                seen.insert(digest, path);
-            }
+                sample_fingerprint(&path, size)?
+            };
+            sample_groups.entry(fingerprint).or_default().push(path);
             if let Some(bar) = &progress {
                 bar.inc(1);
+            }
+        }
+        for candidates in sample_groups.values_mut().filter(|files| files.len() > 1) {
+            let mut seen: HashMap<String, PathBuf> = HashMap::new();
+            for path in candidates.drain(..) {
+                let digest = hash(&path)?;
+                if let Some(retained) = seen.get(&digest) {
+                    plan.push(Removal {
+                        path,
+                        retained: retained.clone(),
+                        size,
+                    });
+                } else {
+                    seen.insert(digest, path);
+                }
             }
         }
     }
@@ -143,6 +179,27 @@ mod tests {
                 .all(|item| item.retained == temp.path().join("a") && item.size == 4)
         );
         assert_eq!(plan.iter().map(|item| item.size).sum::<u64>(), 8);
+    }
+
+    #[test]
+    fn sample_collisions_still_require_a_full_hash_match() {
+        use super::build_plan;
+        let temp = TestDir::new("dedup-sample-collision");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        let mut first = vec![b'x'; 12_000];
+        let mut second = first.clone();
+        first[6_000] = b'a';
+        second[6_000] = b'b';
+        std::fs::write(&a, first).unwrap();
+        std::fs::write(&b, second).unwrap();
+        let plan = build_plan(temp.path(), |path| {
+            Ok(crate::file_validation::hash::hash_file(
+                path.to_str().unwrap(),
+            )?)
+        })
+        .unwrap();
+        assert!(plan.is_empty());
     }
 
     #[test]
