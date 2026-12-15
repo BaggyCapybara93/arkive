@@ -2,7 +2,7 @@ use crate::file_module::cleanup::CleanupOptions;
 use crate::file_module::compress::ArchiveFormat;
 use crate::file_module::{FileManager, FileManagerError};
 use crate::settings::Settings;
-use indicatif::ProgressBar;
+use indicatif::{MultiProgress, ProgressBar};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -114,7 +114,11 @@ impl Job {
     /// `progress` is the shared batch-level bar, passed in by whichever worker
     /// thread picked this job up. It's incremented only after the job (and any
     /// cleanup) truly succeeds, so the bar reflects real completions.
-    pub fn execute(&self, progress: Option<&ProgressBar>) -> Result<(), FileManagerError> {
+    pub fn execute(
+        &self,
+        progress: Option<&ProgressBar>,
+        multi: Option<&MultiProgress>,
+    ) -> Result<(), FileManagerError> {
         self.validate()?;
         let settings = self
             .settings
@@ -125,7 +129,7 @@ impl Job {
             Some(dest) => dest.clone(),
             None => self.source.clone(),
         };
-        let fm = FileManager::new(self.source.clone(), dest, settings);
+        let fm = FileManager::new(self.source.clone(), dest, settings).with_progress(multi);
 
         match self.work_type {
             WorkType::Move => {
@@ -181,7 +185,8 @@ impl Job {
         if let Some(cleanup) = &self.cleanup {
             let cleanup_options = cleanup.options()?;
             let cleanup_path = cleanup.path.as_deref().unwrap_or("");
-            let cleanup_manager = FileManager::new(cleanup_path, "", settings.as_ref());
+            let cleanup_manager =
+                FileManager::new(cleanup_path, "", settings.as_ref()).with_progress(multi);
             let _guard = cleanup_manager.acquire_lock();
             cleanup_manager.cleanup(cleanup_options)?;
         }
@@ -227,7 +232,7 @@ mod tests {
             settings: Some(Arc::new(settings)),
         };
 
-        job.execute(None).unwrap();
+        job.execute(None, None).unwrap();
 
         assert!(!source.exists());
         let timestamped_destinations: Vec<_> = std::fs::read_dir(temp.path())
@@ -265,7 +270,7 @@ mod tests {
             settings: Some(Arc::new(Settings::default())),
         };
 
-        job.execute(None).unwrap();
+        job.execute(None, None).unwrap();
 
         let file = std::fs::File::open(destination).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
@@ -301,7 +306,7 @@ mod tests {
             settings: Some(Arc::new(Settings::default())),
         };
 
-        job.execute(None).unwrap();
+        job.execute(None, None).unwrap();
 
         assert_eq!(std::fs::read(destination).unwrap(), b"copy before cleanup");
         assert!(!empty_directory.exists());
@@ -331,7 +336,7 @@ mod tests {
             settings: Some(Arc::new(Settings::default())),
         };
 
-        assert!(job.execute(None).is_err());
+        assert!(job.execute(None, None).is_err());
         assert!(!destination.exists());
     }
 

@@ -1,4 +1,4 @@
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -37,6 +37,7 @@ pub struct FileManager<'a> {
     pub file_path: PathBuf,
     pub file_dest: PathBuf,
     pub settings: &'a Settings,
+    pub(crate) progress: Option<MultiProgress>,
 }
 
 impl<'a> FileManager<'a> {
@@ -49,7 +50,13 @@ impl<'a> FileManager<'a> {
             file_path: file_path.into(),
             file_dest: file_dest.into(),
             settings,
+            progress: None,
         }
+    }
+
+    pub(crate) fn with_progress(mut self, progress: Option<&MultiProgress>) -> Self {
+        self.progress = progress.cloned();
+        self
     }
 
     /// Reserve this operation's source and destination. Operations on disjoint
@@ -79,9 +86,16 @@ impl<'a> FileManager<'a> {
         OperationGuard { paths }
     }
 
-    pub(crate) fn create_progress_bar(len: u64, message: impl Into<String>) -> ProgressBar {
+    pub(crate) fn create_progress_bar(
+        len: u64,
+        message: impl Into<String>,
+        multi: Option<&MultiProgress>,
+    ) -> ProgressBar {
         let bar = ProgressBar::new(len);
-        bar.set_draw_target(ProgressDrawTarget::stderr());
+        let bar = match multi {
+            Some(multi) => multi.add(bar),
+            None => bar,
+        };
         bar.enable_steady_tick(Duration::from_millis(120));
         bar.set_message(message.into());
         bar.set_style(
@@ -92,9 +106,15 @@ impl<'a> FileManager<'a> {
         bar
     }
 
-    pub(crate) fn create_spinner(message: impl Into<String>) -> ProgressBar {
+    pub(crate) fn create_spinner(
+        message: impl Into<String>,
+        multi: Option<&MultiProgress>,
+    ) -> ProgressBar {
         let bar = ProgressBar::new_spinner();
-        bar.set_draw_target(ProgressDrawTarget::stderr());
+        let bar = match multi {
+            Some(multi) => multi.add(bar),
+            None => bar,
+        };
         bar.enable_steady_tick(Duration::from_millis(120));
         bar.set_message(message.into());
         bar.set_style(ProgressStyle::with_template("{spinner:.green} {msg}").unwrap());
@@ -104,11 +124,12 @@ impl<'a> FileManager<'a> {
     pub(crate) fn maybe_create_progress_bar(
         len: u64,
         message: impl Into<String>,
+        multi: Option<&MultiProgress>,
     ) -> Option<ProgressBar> {
         if len <= 1 {
             None
         } else {
-            Some(Self::create_progress_bar(len, message))
+            Some(Self::create_progress_bar(len, message, multi))
         }
     }
 }
@@ -165,8 +186,56 @@ mod tests {
 
     #[test]
     fn progress_bars_are_only_created_for_multi_item_operations() {
-        assert!(FileManager::maybe_create_progress_bar(1, "test").is_none());
-        assert!(FileManager::maybe_create_progress_bar(2, "test").is_some());
+        assert!(FileManager::maybe_create_progress_bar(1, "test", None).is_none());
+        assert!(FileManager::maybe_create_progress_bar(2, "test", None).is_some());
+    }
+
+    #[test]
+    fn child_indicators_follow_the_shared_draw_target() {
+        use indicatif::{MultiProgress, ProgressDrawTarget, TermLike};
+        use std::io;
+
+        #[derive(Debug)]
+        struct TestTerminal;
+        impl TermLike for TestTerminal {
+            fn width(&self) -> u16 {
+                80
+            }
+            fn move_cursor_up(&self, _: usize) -> io::Result<()> {
+                Ok(())
+            }
+            fn move_cursor_down(&self, _: usize) -> io::Result<()> {
+                Ok(())
+            }
+            fn move_cursor_right(&self, _: usize) -> io::Result<()> {
+                Ok(())
+            }
+            fn move_cursor_left(&self, _: usize) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_line(&self, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_str(&self, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+            fn clear_line(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn flush(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let multi =
+            MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(TestTerminal)));
+        let bar = FileManager::create_progress_bar(2, "test", Some(&multi));
+        let spinner = FileManager::create_spinner("test", Some(&multi));
+        assert!(!bar.is_hidden());
+        assert!(!spinner.is_hidden());
+        multi.set_draw_target(ProgressDrawTarget::hidden());
+        assert!(bar.is_hidden());
+        assert!(spinner.is_hidden());
     }
 
     #[test]

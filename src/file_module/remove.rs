@@ -45,6 +45,7 @@ impl<'a> FileManager<'a> {
             FileManager::maybe_create_progress_bar(
                 files_to_remove.len().max(1) as u64,
                 "Removing matching files",
+                self.progress.as_ref(),
             )
         } else {
             None

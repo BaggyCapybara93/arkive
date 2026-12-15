@@ -99,6 +99,7 @@ fn collect_files(
 fn build_plan(
     dir: &Path,
     mut hash: impl FnMut(&Path) -> Result<String, FileManagerError>,
+    make_progress: impl FnOnce(u64) -> Option<indicatif::ProgressBar>,
 ) -> Result<Vec<Removal>, FileManagerError> {
     let mut groups = BTreeMap::new();
     collect_files(dir, &mut groups)?;
@@ -107,8 +108,7 @@ fn build_plan(
         .filter(|files| files.len() > 1)
         .map(|files| files.len() as u64)
         .sum();
-    let progress =
-        FileManager::maybe_create_progress_bar(candidates.max(1), "Hashing duplicate candidates");
+    let progress = make_progress(candidates);
     let mut plan = Vec::new();
     for (size, mut files) in groups {
         if files.len() < 2 {
@@ -124,14 +124,20 @@ fn build_plan(
         };
         for (path, fingerprint) in files.into_iter().zip(fingerprints) {
             sample_groups.entry(fingerprint).or_default().push(path);
-            if let Some(bar) = &progress {
-                bar.inc(1);
-            }
         }
-        for candidates in sample_groups.values_mut().filter(|files| files.len() > 1) {
+        for candidates in sample_groups.values_mut() {
+            if candidates.len() == 1 {
+                if let Some(bar) = &progress {
+                    bar.inc(1);
+                }
+                continue;
+            }
             let mut seen: HashMap<String, PathBuf> = HashMap::new();
             for path in candidates.drain(..) {
                 let digest = hash(&path)?;
+                if let Some(bar) = &progress {
+                    bar.inc(1);
+                }
                 if let Some(retained) = seen.get(&digest) {
                     plan.push(Removal {
                         path,
@@ -156,12 +162,22 @@ impl<'a> FileManager<'a> {
     pub fn folder_deduplication(&self, to_trash: bool) -> Result<(), FileManagerError> {
         let src = self.file_path.as_path();
         crate::file_validation::handlers::valid_directory(src)?;
-        let plan = build_plan(src, |path| {
-            let path = path
-                .to_str()
-                .ok_or_else(|| FileManagerError::InvalidInput("Invalid UTF-8 file path".into()))?;
-            Ok(hash_file(path)?)
-        })?;
+        let plan = build_plan(
+            src,
+            |path| {
+                let path = path.to_str().ok_or_else(|| {
+                    FileManagerError::InvalidInput("Invalid UTF-8 file path".into())
+                })?;
+                Ok(hash_file(path)?)
+            },
+            |candidates| {
+                FileManager::maybe_create_progress_bar(
+                    candidates,
+                    "Checking duplicate candidates",
+                    self.progress.as_ref(),
+                )
+            },
+        )?;
         let bytes: u128 = plan.iter().map(|entry| u128::from(entry.size)).sum();
         let trash = to_trash && self.settings.enable_trash;
         println!("Duplicate removal plan ({} file(s)):", plan.len());
@@ -220,12 +236,16 @@ mod tests {
         std::fs::write(temp.path().join("different"), b"diff").unwrap();
         std::fs::write(temp.path().join("unique"), b"unique-size").unwrap();
         let mut hashed = Vec::new();
-        let plan = build_plan(temp.path(), |path| {
-            hashed.push(path.to_path_buf());
-            Ok(crate::file_validation::hash::hash_file(
-                path.to_str().unwrap(),
-            )?)
-        })
+        let plan = build_plan(
+            temp.path(),
+            |path| {
+                hashed.push(path.to_path_buf());
+                Ok(crate::file_validation::hash::hash_file(
+                    path.to_str().unwrap(),
+                )?)
+            },
+            |_| None,
+        )
         .unwrap();
         assert_eq!(hashed.len(), 4);
         assert!(!hashed.contains(&temp.path().join("unique")));
@@ -251,13 +271,42 @@ mod tests {
         second[6_000] = b'b';
         std::fs::write(&a, first).unwrap();
         std::fs::write(&b, second).unwrap();
-        let plan = build_plan(temp.path(), |path| {
-            Ok(crate::file_validation::hash::hash_file(
-                path.to_str().unwrap(),
-            )?)
-        })
+        let plan = build_plan(
+            temp.path(),
+            |path| {
+                Ok(crate::file_validation::hash::hash_file(
+                    path.to_str().unwrap(),
+                )?)
+            },
+            |_| None,
+        )
         .unwrap();
         assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn candidate_progress_waits_for_full_hashes() {
+        let temp = TestDir::new("dedup-progress");
+        std::fs::write(temp.path().join("a"), b"same").unwrap();
+        std::fs::write(temp.path().join("b"), b"same").unwrap();
+        let bar = indicatif::ProgressBar::hidden();
+        let mut calls = 0;
+        super::build_plan(
+            temp.path(),
+            |_| {
+                assert_eq!(bar.position(), calls);
+                assert!(bar.position() < bar.length().unwrap());
+                calls += 1;
+                Ok("same".into())
+            },
+            |count| {
+                bar.set_length(count);
+                Some(bar.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(bar.position(), 2);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::batch_module::plan::BatchPlan;
 use crate::batch_module::thread_pool::ThreadPool;
 use crate::batch_module::{BatchError, Job};
 
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
 impl From<BatchCompressionMethod> for crate::file_module::compress::CompressionMethod {
     fn from(batch_method: BatchCompressionMethod) -> Self {
@@ -59,14 +59,10 @@ impl BatchHandler {
             .map(|n| n.get())
             .unwrap_or(4);
 
-        // MultiProgress coordinates the draw target so multiple bars (this one,
-        // plus any per-file bar elsewhere in the pipeline) render as stacked
-        // lines instead of overwriting each other.
         let multi = MultiProgress::new();
 
         let progress = if !self.commands.is_empty() {
             let bar = multi.add(ProgressBar::new(self.commands.len() as u64));
-            bar.set_draw_target(ProgressDrawTarget::stderr());
             bar.set_message("Running batch jobs");
             bar.set_style(
                 ProgressStyle::with_template("{msg} [{bar:40.cyan/blue}] {pos}/{len}")
@@ -87,7 +83,7 @@ impl BatchHandler {
 
         // Hand a clone of the bar to the pool; each worker thread will clone it
         // again internally so it can call .inc(1) when its own job finishes.
-        let pool = ThreadPool::new(worker_count, progress.clone());
+        let pool = ThreadPool::new(worker_count, progress.clone(), multi);
 
         let mut submission_error = None;
         for (index, job) in self.commands.iter().enumerate() {

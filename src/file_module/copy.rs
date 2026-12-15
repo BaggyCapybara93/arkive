@@ -522,7 +522,10 @@ impl<'a> FileManager<'a> {
 
             // Avoid a separate full-tree scan just to compute a progress total.
             // The copy walk increments the spinner as entries are installed.
-            let progress = Some(FileManager::create_spinner("Copying directory"));
+            let progress = Some(FileManager::create_spinner(
+                "Copying directory",
+                self.progress.as_ref(),
+            ));
 
             copy_dir_recursive_filtered(
                 src,

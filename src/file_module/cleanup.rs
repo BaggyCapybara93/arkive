@@ -50,7 +50,10 @@ impl<'a> FileManager<'a> {
 
         let now = SystemTime::now();
         let thirty_days = 30 * 24 * 60 * 60;
-        let progress = Some(FileManager::create_spinner("Scanning for unused files"));
+        let progress = Some(FileManager::create_spinner(
+            "Scanning for unused files",
+            self.progress.as_ref(),
+        ));
 
         // Collect matches instead of just printing them, so the scan
         // actually reports something usable when it's done.
@@ -154,6 +157,7 @@ impl<'a> FileManager<'a> {
         let mut empty_dirs: Vec<PathBuf> = Vec::new();
         let progress = Some(FileManager::create_spinner(
             "Scanning for empty directories",
+            self.progress.as_ref(),
         ));
 
         Self::find_empty_dirs_recursive(&src.to_path_buf(), &mut empty_dirs, progress.as_ref())?;

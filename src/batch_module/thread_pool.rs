@@ -1,6 +1,6 @@
 use crate::batch_module::{BatchError, Job};
 use crate::file_module::FileManagerError;
-use indicatif::ProgressBar;
+use indicatif::{MultiProgress, ProgressBar};
 use std::sync::Arc;
 use std::{
     sync::{Mutex, mpsc},
@@ -35,7 +35,7 @@ impl ThreadPool {
     /// It's captured once here and cloned into every worker thread, so each
     /// worker can call `.inc(1)` on the SAME underlying bar the instant its
     /// own job finishes.
-    pub fn new(size: usize, progress: Option<ProgressBar>) -> Self {
+    pub fn new(size: usize, progress: Option<ProgressBar>, multi: MultiProgress) -> Self {
         let (sender, receiver) = mpsc::channel::<ThreadMessage>();
         let (result_sender, result_receiver) = mpsc::channel::<ThreadResult>();
         let receiver = Arc::new(Mutex::new(receiver));
@@ -48,6 +48,7 @@ impl ThreadPool {
             // ProgressBar is internally Arc-backed, so this clone is cheap and
             // all workers end up incrementing the same visible bar.
             let progress = progress.clone();
+            let multi = multi.clone();
 
             let handle = thread::spawn(move || {
                 loop {
@@ -61,7 +62,7 @@ impl ThreadPool {
 
                     match message {
                         Ok(ThreadMessage::Job { index, job }) => {
-                            match job.execute(progress.as_ref()) {
+                            match job.execute(progress.as_ref(), Some(&multi)) {
                                 Ok(_) => {
                                     let _ = result_sender.send(ThreadResult::Ok);
                                 }
