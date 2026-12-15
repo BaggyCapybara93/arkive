@@ -68,33 +68,48 @@ impl FromStr for CompressionMethod {
     }
 }
 
-///Creates the encoder for the specific compression method using the methods sepcificied for said library
-fn create_encoder(
-    method: &CompressionMethod,
-    file: fs::File,
-) -> Result<Box<dyn Write>, FileManagerError> {
+// Finalize each codec explicitly so errors are reported before the archive is installed.
+fn write_compressed_tar<W: Write>(
+    method: CompressionMethod,
+    output: W,
+    append: impl FnOnce(&mut tar::Builder<&mut dyn Write>) -> Result<(), FileManagerError>,
+) -> Result<(), FileManagerError> {
+    let write_tar = |writer: &mut dyn Write| -> Result<(), FileManagerError> {
+        let mut tar = tar::Builder::new(writer);
+        append(&mut tar)?;
+        tar.finish()?;
+        Ok(())
+    };
     match method {
-        CompressionMethod::Gzip => Ok(Box::new(flate2::write::GzEncoder::new(
-            file,
-            flate2::Compression::default(),
-        ))),
-
-        CompressionMethod::Zstd => {
-            let encoder = zstd::Encoder::new(file, 3).map_err(FileManagerError::Io)?;
-            Ok(Box::new(encoder.auto_finish()))
+        CompressionMethod::Gzip => {
+            let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::default());
+            write_tar(&mut encoder)?;
+            encoder.finish()?;
         }
-
-        CompressionMethod::Lz4 => Ok(Box::new(
-            lz4_flex::frame::FrameEncoder::new(file).auto_finish(),
-        )),
-
-        CompressionMethod::Xz => Ok(Box::new(xz2::write::XzEncoder::new(file, 6))),
-
-        CompressionMethod::Bzip2 => Ok(Box::new(bzip2::write::BzEncoder::new(
-            file,
-            bzip2::Compression::default(),
-        ))),
+        CompressionMethod::Zstd => {
+            let mut encoder = zstd::Encoder::new(output, 3)?;
+            write_tar(&mut encoder)?;
+            encoder.finish()?;
+        }
+        CompressionMethod::Lz4 => {
+            let frame =
+                lz4_flex::frame::FrameInfo::new().block_size(lz4_flex::frame::BlockSize::Max1MB);
+            let mut encoder = lz4_flex::frame::FrameEncoder::with_frame_info(frame, output);
+            write_tar(&mut encoder)?;
+            encoder.finish().map_err(std::io::Error::from)?;
+        }
+        CompressionMethod::Xz => {
+            let mut encoder = xz2::write::XzEncoder::new(output, 6);
+            write_tar(&mut encoder)?;
+            encoder.finish()?;
+        }
+        CompressionMethod::Bzip2 => {
+            let mut encoder = bzip2::write::BzEncoder::new(output, bzip2::Compression::default());
+            write_tar(&mut encoder)?;
+            encoder.finish()?;
+        }
     }
+    Ok(())
 }
 
 impl<'a> FileManager<'a> {
@@ -149,30 +164,28 @@ impl<'a> FileManager<'a> {
         let staging = create_temp_file_sibling(&final_dst)?;
         let result = (|| {
             let file = fs::File::create(&staging)?;
-            let encoder = create_encoder(&method, file)?;
-            let mut tar = tar::Builder::new(encoder);
+            write_compressed_tar(method, file, |tar| {
+                if src.is_dir() {
+                    let src_name = src.file_name().ok_or_else(|| {
+                        FileManagerError::InvalidInput("Invalid directory name".into())
+                    })?;
+                    tar.append_dir(src_name, src)?;
+                    append_directory_filtered(
+                        tar,
+                        src,
+                        std::path::Path::new(src_name),
+                        matcher,
+                        &mut ignore_stats,
+                    )?;
+                } else {
+                    let name = src.file_name().ok_or_else(|| {
+                        FileManagerError::InvalidInput("Invalid file name".into())
+                    })?;
+                    tar.append_path_with_name(src, name)?;
+                }
 
-            if src.is_dir() {
-                let src_name = src.file_name().ok_or_else(|| {
-                    FileManagerError::InvalidInput("Invalid directory name".into())
-                })?;
-                tar.append_dir(src_name, src)?;
-                append_directory_filtered(
-                    &mut tar,
-                    src,
-                    std::path::Path::new(src_name),
-                    matcher,
-                    &mut ignore_stats,
-                )?;
-            } else {
-                let name = src
-                    .file_name()
-                    .ok_or_else(|| FileManagerError::InvalidInput("Invalid file name".into()))?;
-                tar.append_path_with_name(src, name)?;
-            }
-
-            tar.finish()?;
-            drop(tar);
+                Ok(())
+            })?;
             fs::rename(&staging, &final_dst)?;
             Ok(())
         })();
@@ -229,7 +242,11 @@ impl<'a> FileManager<'a> {
         let staging = create_temp_file_sibling(&final_dst)?;
         let result = (|| {
             let file = fs::File::create(&staging)?;
-            let mut archive = zip::ZipWriter::new(file);
+            let mut archive = zip::ZipWriter::new(std::io::BufWriter::with_capacity(
+                ARCHIVE_COPY_BUFFER_BYTES,
+                file,
+            ));
+            let mut buffer = vec![0u8; ARCHIVE_COPY_BUFFER_BYTES];
 
             if source_metadata.is_dir() {
                 let src_name = src.file_name().ok_or_else(|| {
@@ -237,6 +254,7 @@ impl<'a> FileManager<'a> {
                 })?;
                 append_zip_directory_filtered(
                     &mut archive,
+                    &mut buffer,
                     src,
                     std::path::Path::new(src_name),
                     matcher,
@@ -246,10 +264,10 @@ impl<'a> FileManager<'a> {
                 let name = src
                     .file_name()
                     .ok_or_else(|| FileManagerError::InvalidInput("Invalid file name".into()))?;
-                append_zip_file(&mut archive, src, std::path::Path::new(name))?;
+                append_zip_file(&mut archive, &mut buffer, src, std::path::Path::new(name))?;
             }
 
-            archive.finish().map_err(zip_error)?;
+            archive.finish().map_err(zip_error)?.flush()?;
             fs::rename(&staging, &final_dst)?;
             Ok(())
         })();
@@ -345,7 +363,8 @@ fn zip_entry_name(path: &Path) -> Result<String, FileManagerError> {
 }
 
 fn append_zip_file(
-    archive: &mut zip::ZipWriter<fs::File>,
+    archive: &mut zip::ZipWriter<std::io::BufWriter<fs::File>>,
+    buffer: &mut [u8],
     source: &Path,
     archive_path: &Path,
 ) -> Result<(), FileManagerError> {
@@ -353,9 +372,8 @@ fn append_zip_file(
     archive
         .start_file(zip_entry_name(archive_path)?, zip_options(source))
         .map_err(zip_error)?;
-    let mut buffer = [0u8; ARCHIVE_COPY_BUFFER_BYTES];
     loop {
-        let count = match source_file.read(&mut buffer) {
+        let count = match source_file.read(buffer) {
             Ok(count) => count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
@@ -369,7 +387,8 @@ fn append_zip_file(
 }
 
 fn append_zip_directory_filtered(
-    archive: &mut zip::ZipWriter<fs::File>,
+    archive: &mut zip::ZipWriter<std::io::BufWriter<fs::File>>,
+    buffer: &mut [u8],
     source: &Path,
     archive_path: &Path,
     matcher: Option<&IgnoreMatcher>,
@@ -404,9 +423,9 @@ fn append_zip_directory_filtered(
 
         let destination = archive_path.join(entry.file_name());
         if file_type.is_dir() {
-            append_zip_directory_filtered(archive, &path, &destination, matcher, stats)?;
+            append_zip_directory_filtered(archive, buffer, &path, &destination, matcher, stats)?;
         } else if file_type.is_file() {
-            append_zip_file(archive, &path, &destination)?;
+            append_zip_file(archive, buffer, &path, &destination)?;
         } else {
             return Err(FileManagerError::InvalidInput(format!(
                 "ZIP source must contain only regular files and directories: {path:?}"
@@ -459,6 +478,43 @@ mod tests {
     use lz4_flex::frame::FrameDecoder;
     use std::fs::File;
     use xz2::read::XzDecoder;
+
+    #[test]
+    fn codec_finalization_errors_are_reported() {
+        use std::cell::Cell;
+        use std::io::{self, Write};
+        use std::rc::Rc;
+
+        struct FailingWriter(Rc<Cell<bool>>);
+        impl Write for FailingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0.get() {
+                    Err(io::Error::other("final write failed"))
+                } else {
+                    Ok(bytes.len())
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for method in [
+            CompressionMethod::Gzip,
+            CompressionMethod::Zstd,
+            CompressionMethod::Lz4,
+            CompressionMethod::Xz,
+            CompressionMethod::Bzip2,
+        ] {
+            let fail = Rc::new(Cell::new(false));
+            let result = super::write_compressed_tar(method, FailingWriter(fail.clone()), |tar| {
+                tar.finish()?;
+                fail.set(true);
+                Ok(())
+            });
+            assert!(result.is_err(), "{method:?} ignored finalization error");
+        }
+    }
 
     #[test]
     fn bzip2_aliases_parse_to_bzip2() {
