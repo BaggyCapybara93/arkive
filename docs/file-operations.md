@@ -50,7 +50,8 @@ methods are `gzip`/`gz`, `zstd`/`zst`, `lz4`, `xz`, and `bzip2`/`bz2`. The desti
 extension must match the selected method: `.tar.gz`/`.tgz` for gzip,
 `.tar.zst`/`.tzst` for Zstandard, `.tar.lz4` for LZ4, `.tar.xz` for XZ, or
 `.tar.bz2`/`.tbz`/`.tbz2` for bzip2.
-LZ4 favors quick archive creation and restoration; XZ favors smaller archives
+Zstandard automatically uses up to four background compression workers when
+CPU capacity permits. LZ4 favors quick archive creation and restoration; XZ favors smaller archives
 at the cost of more CPU time. bzip2 is a widely supported compatibility format,
 but is generally slower than LZ4 or Zstandard.
 

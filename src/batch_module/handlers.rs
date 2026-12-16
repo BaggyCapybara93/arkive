@@ -57,7 +57,7 @@ impl BatchHandler {
 
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(4);
+            .unwrap_or(1);
 
         let multi = MultiProgress::new();
 
@@ -85,9 +85,16 @@ impl BatchHandler {
         // again internally so it can call .inc(1) when its own job finishes.
         let pool = ThreadPool::new(worker_count, progress.clone(), multi);
 
+        // Reserve one CPU for each batch job before assigning codec workers.
+        let zstd_workers =
+            crate::file_module::compress::zstd_workers_for_budget(threads, worker_count);
         let mut submission_error = None;
         for (index, job) in self.commands.iter().enumerate() {
-            if let Err(error) = pool.add_job(index + 1, job.clone()) {
+            let mut job = job.clone();
+            if let Some(settings) = &mut job.settings {
+                Arc::make_mut(settings).zstd_workers = Some(zstd_workers);
+            }
+            if let Err(error) = pool.add_job(index + 1, job) {
                 submission_error = Some(error);
                 break;
             }
@@ -140,6 +147,40 @@ mod tests {
             archive_format: None,
             timestamp: None,
             settings: None,
+        }
+    }
+
+    #[test]
+    fn batch_zstd_archives_round_trip() {
+        use std::io::Read;
+        let temp = TestDir::new("batch-zstd-roundtrip");
+        let data: Vec<u8> = (0..3_000_000)
+            .map(|i| ((i * 17 + i / 197) % 256) as u8)
+            .collect();
+        let mut jobs = Vec::new();
+        for index in 0..2 {
+            let source = temp.path().join(format!("source-{index}"));
+            let destination = temp.path().join(format!("archive-{index}.tar.zst"));
+            std::fs::write(&source, &data).unwrap();
+            let mut job = copy_job(&source, &destination);
+            job.work_type = WorkType::Compress;
+            job.compression_method = Some(BatchCompressionMethod::Zstd);
+            jobs.push(job);
+        }
+        BatchHandler::new(jobs, &Settings::default()).run().unwrap();
+        for index in 0..2 {
+            let file =
+                std::fs::File::open(temp.path().join(format!("archive-{index}.tar.zst"))).unwrap();
+            let decoder = zstd::Decoder::new(file).unwrap();
+            let mut archive = tar::Archive::new(decoder);
+            let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+            assert_eq!(
+                entry.path().unwrap(),
+                std::path::PathBuf::from(format!("source-{index}"))
+            );
+            let mut restored = Vec::new();
+            entry.read_to_end(&mut restored).unwrap();
+            assert_eq!(restored, data);
         }
     }
 

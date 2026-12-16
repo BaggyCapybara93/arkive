@@ -66,6 +66,10 @@ needed for `empty_trash` alone.
 }
 ```
 
+Batch jobs share the available CPU budget for Zstandard compression. Arkive
+allocates workers based on the batch pool size and uses single-threaded
+compression when there is insufficient capacity.
+
 Batch jobs may run in parallel, so avoid operations that modify overlapping
 paths. If a job fails, other queued jobs may still finish. The command exits
 with an error identifying the lowest-numbered failed job and its cause.

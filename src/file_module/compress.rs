@@ -16,6 +16,19 @@ use crate::file_validation::handlers::{
 use super::manager::FileManager;
 
 const ARCHIVE_COPY_BUFFER_BYTES: usize = 128 * 1024;
+const MAX_ZSTD_WORKERS: usize = 4;
+
+// Each archive also occupies its calling thread. Keep it in the CPU budget.
+pub(crate) fn zstd_workers_for_budget(cpus: usize, concurrent_jobs: usize) -> u32 {
+    let per_job = cpus.max(1) / concurrent_jobs.max(1);
+    let workers = per_job.saturating_sub(1).min(MAX_ZSTD_WORKERS);
+    if workers < 2 { 0 } else { workers as u32 }
+}
+
+fn default_zstd_workers() -> u32 {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    zstd_workers_for_budget(cpus, 1)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,6 +85,7 @@ impl FromStr for CompressionMethod {
 fn write_compressed_tar<W: Write>(
     method: CompressionMethod,
     output: W,
+    zstd_workers: u32,
     append: impl FnOnce(&mut tar::Builder<&mut dyn Write>) -> Result<(), FileManagerError>,
 ) -> Result<(), FileManagerError> {
     let write_tar = |writer: &mut dyn Write| -> Result<(), FileManagerError> {
@@ -88,6 +102,9 @@ fn write_compressed_tar<W: Write>(
         }
         CompressionMethod::Zstd => {
             let mut encoder = zstd::Encoder::new(output, 3)?;
+            if zstd_workers > 0 {
+                encoder.multithread(zstd_workers)?;
+            }
             write_tar(&mut encoder)?;
             encoder.finish()?;
         }
@@ -164,28 +181,35 @@ impl<'a> FileManager<'a> {
         let staging = create_temp_file_sibling(&final_dst)?;
         let result = (|| {
             let file = fs::File::create(&staging)?;
-            write_compressed_tar(method, file, |tar| {
-                if src.is_dir() {
-                    let src_name = src.file_name().ok_or_else(|| {
-                        FileManagerError::InvalidInput("Invalid directory name".into())
-                    })?;
-                    tar.append_dir(src_name, src)?;
-                    append_directory_filtered(
-                        tar,
-                        src,
-                        std::path::Path::new(src_name),
-                        matcher,
-                        &mut ignore_stats,
-                    )?;
-                } else {
-                    let name = src.file_name().ok_or_else(|| {
-                        FileManagerError::InvalidInput("Invalid file name".into())
-                    })?;
-                    tar.append_path_with_name(src, name)?;
-                }
+            write_compressed_tar(
+                method,
+                file,
+                self.settings
+                    .zstd_workers
+                    .unwrap_or_else(default_zstd_workers),
+                |tar| {
+                    if src.is_dir() {
+                        let src_name = src.file_name().ok_or_else(|| {
+                            FileManagerError::InvalidInput("Invalid directory name".into())
+                        })?;
+                        tar.append_dir(src_name, src)?;
+                        append_directory_filtered(
+                            tar,
+                            src,
+                            std::path::Path::new(src_name),
+                            matcher,
+                            &mut ignore_stats,
+                        )?;
+                    } else {
+                        let name = src.file_name().ok_or_else(|| {
+                            FileManagerError::InvalidInput("Invalid file name".into())
+                        })?;
+                        tar.append_path_with_name(src, name)?;
+                    }
 
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
             fs::rename(&staging, &final_dst)?;
             Ok(())
         })();
@@ -480,6 +504,50 @@ mod tests {
     use xz2::read::XzDecoder;
 
     #[test]
+    fn zstd_worker_budget_reserves_capacity_for_batch_jobs() {
+        use super::zstd_workers_for_budget;
+        assert_eq!(zstd_workers_for_budget(1, 1), 0);
+        assert_eq!(zstd_workers_for_budget(2, 1), 0);
+        assert_eq!(zstd_workers_for_budget(3, 1), 2);
+        assert_eq!(zstd_workers_for_budget(16, 1), 4);
+        assert_eq!(zstd_workers_for_budget(8, 4), 0);
+        assert_eq!(zstd_workers_for_budget(16, 4), 3);
+        for cpus in 1..65 {
+            for jobs in 1..=cpus {
+                let workers = zstd_workers_for_budget(cpus, jobs) as usize;
+                assert!(workers <= 4);
+                assert!(jobs * (workers + 1) <= cpus);
+            }
+        }
+    }
+
+    #[test]
+    fn zstd_worker_modes_round_trip_large_archive() {
+        use std::io::Read;
+        let data: Vec<u8> = (0..5_000_000)
+            .map(|i| ((i * 31 + i / 251) % 256) as u8)
+            .collect();
+        for workers in [0, 2, 4] {
+            let mut compressed = Vec::new();
+            super::write_compressed_tar(CompressionMethod::Zstd, &mut compressed, workers, |tar| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, "data", data.as_slice())?;
+                Ok(())
+            })
+            .unwrap();
+            let decoder = zstd::Decoder::new(compressed.as_slice()).unwrap();
+            let mut archive = tar::Archive::new(decoder);
+            let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+            let mut restored = Vec::new();
+            entry.read_to_end(&mut restored).unwrap();
+            assert_eq!(restored, data, "workers={workers}");
+        }
+    }
+
+    #[test]
     fn codec_finalization_errors_are_reported() {
         use std::cell::Cell;
         use std::io::{self, Write};
@@ -499,19 +567,21 @@ mod tests {
             }
         }
 
-        for method in [
-            CompressionMethod::Gzip,
-            CompressionMethod::Zstd,
-            CompressionMethod::Lz4,
-            CompressionMethod::Xz,
-            CompressionMethod::Bzip2,
+        for (method, workers) in [
+            (CompressionMethod::Gzip, 0),
+            (CompressionMethod::Zstd, 0),
+            (CompressionMethod::Zstd, 2),
+            (CompressionMethod::Lz4, 0),
+            (CompressionMethod::Xz, 0),
+            (CompressionMethod::Bzip2, 0),
         ] {
             let fail = Rc::new(Cell::new(false));
-            let result = super::write_compressed_tar(method, FailingWriter(fail.clone()), |tar| {
-                tar.finish()?;
-                fail.set(true);
-                Ok(())
-            });
+            let result =
+                super::write_compressed_tar(method, FailingWriter(fail.clone()), workers, |tar| {
+                    tar.finish()?;
+                    fail.set(true);
+                    Ok(())
+                });
             assert!(result.is_err(), "{method:?} ignored finalization error");
         }
     }

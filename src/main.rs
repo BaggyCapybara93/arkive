@@ -46,6 +46,7 @@ fn main() -> Result<(), AppError> {
         enable_metadata: config.enable_metadata,
         compression_method: config.compression_method,
         use_timestamp: config.use_timestamp,
+        zstd_workers: None,
     };
 
     cli_handler(cli.command, &settings, &config_manager, dry_run_requested)?;

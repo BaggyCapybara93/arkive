@@ -21,7 +21,7 @@ tar = "0.4.46"
 thiserror = "2.0.18"
 xz2 = "0.1.7"
 zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
-zstd = "0.13.3"
+zstd = { version = "0.13.3", features = ["zstdmt"] }
 rustls = "0.23"
 rustls-pemfile = "2"
 subtle = "2"
