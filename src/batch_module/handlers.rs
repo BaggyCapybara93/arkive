@@ -8,6 +8,9 @@ use crate::batch_module::job::BatchCompressionMethod;
 use crate::batch_module::plan::BatchPlan;
 use crate::batch_module::thread_pool::ThreadPool;
 use crate::batch_module::{BatchError, Job};
+use crate::file_module::compress::{
+    CompressionMethod, bounded_zstd_workers, zstd_workers_for_budget,
+};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
@@ -25,6 +28,44 @@ impl From<BatchCompressionMethod> for crate::file_module::compress::CompressionM
 
 pub struct BatchHandler {
     pub commands: Vec<Job>,
+}
+
+// File sizes are scheduling hints only. Unknown sizes and directories keep
+// the even split, without walking input trees or changing job order.
+fn dominant_zstd_job(jobs: &[Job]) -> Option<usize> {
+    const SMALL: u64 = 1024 * 1024;
+    const LARGE: u64 = 16 * 1024 * 1024;
+    let mut large = None;
+    for (index, job) in jobs.iter().enumerate() {
+        if job.tar_method() != Some(CompressionMethod::Zstd) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&job.source).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        if metadata.len() >= LARGE && large.is_none() {
+            large = Some(index);
+        } else if metadata.len() > SMALL {
+            return None;
+        }
+    }
+    large
+}
+
+fn zstd_allocation(jobs: &[Job], cpus: usize, pool_size: usize) -> impl Fn(usize) -> u32 {
+    let even = zstd_workers_for_budget(cpus, pool_size);
+    let spare = bounded_zstd_workers(cpus.saturating_sub(pool_size));
+    let dominant = if pool_size >= 3 && spare > even {
+        dominant_zstd_job(jobs)
+    } else {
+        None
+    };
+    move |index| match dominant {
+        Some(large) if index == large => spare,
+        Some(_) => 0,
+        None => even,
+    }
 }
 
 impl BatchHandler {
@@ -86,13 +127,14 @@ impl BatchHandler {
         let pool = ThreadPool::new(worker_count, progress.clone(), multi);
 
         // Reserve one CPU for each batch job before assigning codec workers.
-        let zstd_workers =
-            crate::file_module::compress::zstd_workers_for_budget(threads, worker_count);
+        let zstd_workers = zstd_allocation(&self.commands, threads, worker_count);
         let mut submission_error = None;
         for (index, job) in self.commands.iter().enumerate() {
             let mut job = job.clone();
-            if let Some(settings) = &mut job.settings {
-                Arc::make_mut(settings).zstd_workers = Some(zstd_workers);
+            if job.tar_method() == Some(CompressionMethod::Zstd)
+                && let Some(settings) = &mut job.settings
+            {
+                Arc::make_mut(settings).zstd_workers = Some(zstd_workers(index));
             }
             if let Err(error) = pool.add_job(index + 1, job) {
                 submission_error = Some(error);
@@ -148,6 +190,44 @@ mod tests {
             timestamp: None,
             settings: None,
         }
+    }
+
+    #[test]
+    fn uneven_batches_share_spare_workers_without_exceeding_the_cpu_budget() {
+        let temp = TestDir::new("batch-zstd-allocation");
+        let settings = Settings {
+            compression_method: crate::file_module::compress::CompressionMethod::Zstd,
+            ..Settings::default()
+        };
+        let mut jobs = Vec::new();
+        for i in 0..4 {
+            let source = temp.path().join(i.to_string());
+            std::fs::File::create(&source)
+                .unwrap()
+                .set_len(if i == 2 { 16 << 20 } else { 1024 })
+                .unwrap();
+            let mut job = copy_job(&source, &source.with_extension("tar.zst"));
+            job.work_type = WorkType::Compress;
+            jobs.push(job);
+        }
+        let mut jobs = BatchHandler::new(jobs, &settings).commands;
+        let counts = |jobs: &[Job], cpus| {
+            (0..4)
+                .map(super::zstd_allocation(jobs, cpus, 4))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(counts(&jobs, 8), [0, 0, 4, 0]);
+        assert_eq!(counts(&jobs, 6), [0, 0, 2, 0]);
+        assert_eq!(counts(&jobs, 16), [0, 0, 4, 0]);
+        jobs[2].compression_method = Some(BatchCompressionMethod::Gzip);
+        assert_eq!(counts(&jobs, 8), [0; 4]);
+        jobs[2].compression_method = Some(BatchCompressionMethod::Zstd);
+        jobs[0].source = jobs[2].source.clone();
+        assert_eq!(counts(&jobs, 16), [3; 4]);
+        jobs[0].source = temp.path().to_string_lossy().into_owned();
+        assert_eq!(counts(&jobs, 8), [0; 4]);
+        jobs[0].archive_format = Some(BatchArchiveFormat::Zip);
+        assert_eq!(counts(&jobs, 8), [0, 0, 4, 0]);
     }
 
     #[test]

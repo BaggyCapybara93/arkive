@@ -21,7 +21,11 @@ const MAX_ZSTD_WORKERS: usize = 4;
 // Each archive also occupies its calling thread. Keep it in the CPU budget.
 pub(crate) fn zstd_workers_for_budget(cpus: usize, concurrent_jobs: usize) -> u32 {
     let per_job = cpus.max(1) / concurrent_jobs.max(1);
-    let workers = per_job.saturating_sub(1).min(MAX_ZSTD_WORKERS);
+    bounded_zstd_workers(per_job.saturating_sub(1))
+}
+
+pub(crate) fn bounded_zstd_workers(spare_cpus: usize) -> u32 {
+    let workers = spare_cpus.min(MAX_ZSTD_WORKERS);
     if workers < 2 { 0 } else { workers as u32 }
 }
 

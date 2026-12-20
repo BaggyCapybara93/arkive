@@ -1,5 +1,5 @@
 use crate::file_module::cleanup::CleanupOptions;
-use crate::file_module::compress::ArchiveFormat;
+use crate::file_module::compress::CompressionMethod;
 use crate::file_module::{FileManager, FileManagerError};
 use crate::settings::Settings;
 use indicatif::{MultiProgress, ProgressBar};
@@ -96,6 +96,18 @@ pub struct Job {
 }
 
 impl Job {
+    pub(super) fn tar_method(&self) -> Option<CompressionMethod> {
+        if !matches!(self.work_type, WorkType::Compress)
+            || self.archive_format == Some(BatchArchiveFormat::Zip)
+        {
+            return None;
+        }
+        self.compression_method
+            .clone()
+            .map(Into::into)
+            .or_else(|| self.settings.as_ref().map(|s| s.compression_method))
+    }
+
     pub(crate) fn validate(&self) -> Result<(), FileManagerError> {
         if let Some(cleanup) = &self.cleanup {
             cleanup.options()?;
@@ -153,31 +165,11 @@ impl Job {
                 fm.copy_path(recursive, add_timestamp)?;
             }
             WorkType::Compress => {
-                let archive_format = self
-                    .archive_format
-                    .as_ref()
-                    .map(|format| match format {
-                        BatchArchiveFormat::Tar => ArchiveFormat::Tar,
-                        BatchArchiveFormat::Zip => ArchiveFormat::Zip,
-                    })
-                    .unwrap_or_default();
-                if matches!(archive_format, ArchiveFormat::Zip) {
-                    if self.compression_method.is_some() {
-                        return Err(FileManagerError::InvalidInput(
-                            "compression_method applies only to tar batch archives".into(),
-                        ));
-                    }
-                    let add_timestamp = self.timestamp.unwrap_or(settings.use_timestamp);
-                    fm.compress_zip_path(add_timestamp)?;
-                } else {
-                    let compression_method = self
-                        .compression_method
-                        .as_ref()
-                        .map(|m| m.clone().into())
-                        .or_else(|| self.settings.as_ref().map(|s| s.compression_method));
-                    let method = compression_method.unwrap_or(settings.compression_method);
-                    let add_timestamp = self.timestamp.unwrap_or(settings.use_timestamp);
+                let add_timestamp = self.timestamp.unwrap_or(settings.use_timestamp);
+                if let Some(method) = self.tar_method() {
                     fm.compress_path(method, add_timestamp)?;
+                } else {
+                    fm.compress_zip_path(add_timestamp)?;
                 }
             }
             WorkType::Rename => fm.rename_path()?,

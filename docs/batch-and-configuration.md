@@ -69,6 +69,10 @@ needed for `empty_trash` alone.
 Batch jobs share the available CPU budget for Zstandard compression. Arkive
 allocates workers based on the batch pool size and uses single-threaded
 compression when there is insufficient capacity.
+With at least three batch workers, Arkive can give up to four spare CPU
+threads to one Zstandard input of at least 16 MiB when all other Zstandard
+inputs are files of at most 1 MiB. Directories, unknown sizes and balanced
+workloads keep the even allocation. Jobs stay in submission order.
 
 Batch jobs may run in parallel, so avoid operations that modify overlapping
 paths. If a job fails, other queued jobs may still finish. The command exits
