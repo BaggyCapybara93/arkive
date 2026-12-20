@@ -1,9 +1,10 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use crate::batch_module::job::WorkType;
 use crate::batch_module::{BatchError, Job};
 use crate::file_module::FileManager;
-use crate::file_module::manager::{normalize_lock_path, paths_overlap};
+use crate::file_module::manager::normalize_lock_path;
 
 /// A read-only view of the work that a batch run will submit.
 pub struct BatchPlan {
@@ -77,19 +78,36 @@ impl BatchPlan {
             });
         }
 
-        let mut overlaps = Vec::new();
-        for (left_index, left) in planned.iter().enumerate() {
-            for right in planned.iter().skip(left_index + 1) {
-                if left.lock_paths.iter().any(|left_path| {
-                    right
-                        .lock_paths
-                        .iter()
-                        .any(|right_path| paths_overlap(left_path, right_path))
-                }) {
-                    overlaps.push((left.index, right.index));
+        // Index all jobs first so an ancestor can appear on either side of a pair.
+        let mut owners: HashMap<&Path, Vec<usize>> = HashMap::new();
+        for job in &planned {
+            for path in &job.lock_paths {
+                let ids = owners.entry(path).or_default();
+                if ids.last() != Some(&job.index) {
+                    ids.push(job.index);
                 }
             }
         }
+        let mut overlaps = Vec::new();
+        for (&path, ids) in &owners {
+            for (i, &id) in ids.iter().enumerate() {
+                overlaps.extend(ids[i + 1..].iter().map(|&other| (id, other)));
+            }
+            for parent in path.ancestors().skip(1) {
+                if let Some(parents) = owners.get(parent) {
+                    for &id in ids {
+                        for &other in parents {
+                            if id != other {
+                                overlaps.push((id.min(other), id.max(other)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Two jobs may conflict on more than one path. Print each pair once, in plan order.
+        overlaps.sort_unstable();
+        overlaps.dedup();
 
         Ok(Self {
             jobs: planned,
@@ -151,6 +169,30 @@ mod tests {
             timestamp: None,
             settings: None,
         }
+    }
+
+    #[test]
+    fn indexed_overlaps_match_pairwise_locks_in_plan_order() {
+        use crate::file_module::manager::paths_overlap;
+        let paths = ["data/a", "data", "data/ab", "data/a/b", "other", "data/./a"];
+        let jobs: Vec<_> = paths
+            .iter()
+            .flat_map(|a| paths.iter().map(move |b| job(a, b)))
+            .collect();
+        let plan = BatchPlan::build(&jobs).unwrap();
+        let mut expected = Vec::new();
+        for left in &plan.jobs {
+            for right in &plan.jobs[left.index..] {
+                if left
+                    .lock_paths
+                    .iter()
+                    .any(|a| right.lock_paths.iter().any(|b| paths_overlap(a, b)))
+                {
+                    expected.push((left.index, right.index));
+                }
+            }
+        }
+        assert_eq!(plan.overlaps, expected);
     }
 
     #[test]
