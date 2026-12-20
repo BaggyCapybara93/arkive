@@ -86,6 +86,8 @@ Extract an archive without a metadata sidecar. Arkive recognizes `.tar`,
 `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.tar.lz4`, `.tar.xz`,
 `.tar.bz2`/`.tbz`/`.tbz2`, and `.zip` by filename. The destination must not
 exist; it is created as a directory containing the archive's top-level entries.
+GNU sparse tar entries are extracted as regular files. Holes are written as
+zeroes and count toward both per-file and total expanded-size limits.
 Extraction stages the contents before publication and refuses links, special
 files, duplicate entry paths, unsafe paths, and existing destinations. The
 limits described below for compressed deployment also apply to extraction;

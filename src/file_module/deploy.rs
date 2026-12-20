@@ -483,7 +483,9 @@ fn extract_tar_with_policy<R: Read>(
         validate_archive_path(&path, limits)?;
         if strict {
             let entry_type = entry.header().entry_type();
-            if !entry_type.is_file() && !entry_type.is_dir() {
+            // tar validates GNU sparse maps and exposes the expanded length
+            // through entry.size(), so holes count against both limits below.
+            if !entry_type.is_file() && !entry_type.is_dir() && !entry_type.is_gnu_sparse() {
                 return Err(FileManagerError::InvalidInput(format!(
                     "Unsupported tar entry type at {path:?}"
                 )));
@@ -1462,6 +1464,36 @@ mod tests {
         );
         assert_eq!(fs::read(temp.path().join("first")).unwrap(), b"four");
         assert!(!temp.path().join("second").exists());
+    }
+
+    #[test]
+    fn standalone_extraction_counts_sparse_holes_against_file_limits() {
+        let temp = TestDir::new("extract-sparse");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_size(3);
+        header.set_mode(0o600);
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.set_real_size(515);
+        gnu.sparse[0].set_offset(512);
+        gnu.sparse[0].set_length(3);
+        builder
+            .append_data(&mut header, "sparse", &b"end"[..])
+            .unwrap();
+        let bytes = builder.into_inner().unwrap();
+        let path = temp.path().join("sparse");
+        let limits = ArchiveLimits {
+            file_bytes: 514,
+            ..super::ARCHIVE_LIMITS
+        };
+        let error =
+            super::extract_tar_with_policy(&bytes[..], temp.path(), limits, true).unwrap_err();
+        assert!(error.to_string().contains("per-file limit"), "{error}");
+        assert!(!path.exists());
+        super::extract_tar_with_policy(&bytes[..], temp.path(), super::ARCHIVE_LIMITS, true)
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), [&[0u8; 512][..], b"end"].concat());
     }
 
     #[test]
