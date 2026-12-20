@@ -438,13 +438,9 @@ fn append_zip_directory_filtered(
                 "ZIP source must not contain symbolic links: {path:?}"
             )));
         }
-        let excluded = if let Some(matcher) = matcher {
-            let metadata = entry.metadata()?;
-            matcher.is_excluded(&path, file_type.is_dir(), metadata.len())
-        } else {
-            false
-        };
-        if excluded {
+        if let Some(matcher) = matcher
+            && matcher.excludes_entry(&entry, &path, file_type.is_dir())?
+        {
             stats.record(&path)?;
             continue;
         }
@@ -474,13 +470,9 @@ fn append_directory_filtered<W: Write>(
         let entry = entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
-        let excluded = if let Some(matcher) = matcher {
-            let metadata = entry.metadata()?;
-            matcher.is_excluded(&path, file_type.is_dir(), metadata.len())
-        } else {
-            false
-        };
-        if excluded {
+        if let Some(matcher) = matcher
+            && matcher.excludes_entry(&entry, &path, file_type.is_dir())?
+        {
             stats.record(&path)?;
             continue;
         }
@@ -489,6 +481,23 @@ fn append_directory_filtered<W: Write>(
         if file_type.is_dir() {
             archive.append_dir(&destination, &path)?;
             append_directory_filtered(archive, &path, &destination, matcher, stats)?;
+        } else if file_type.is_file() {
+            // Avoid tar's second path lookup. Check the opened handle in case
+            // the file changed type between reading the directory and opening it.
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut file = options.open(&path)?;
+            if !file.metadata()?.is_file() {
+                return Err(FileManagerError::InvalidInput(format!(
+                    "Archive source changed type: {path:?}"
+                )));
+            }
+            archive.append_file(&destination, &mut file)?;
         } else {
             archive.append_path_with_name(&path, &destination)?;
         }
@@ -606,6 +615,71 @@ mod tests {
     fn archive_formats_parse() {
         assert_eq!("tar".parse::<ArchiveFormat>().unwrap(), ArchiveFormat::Tar);
         assert_eq!("zip".parse::<ArchiveFormat>().unwrap(), ArchiveFormat::Zip);
+    }
+
+    #[test]
+    fn filtered_tar_and_zip_agree_on_patterns_sizes_and_includes() {
+        use crate::file_module::ignore::{IgnoreMatcher, IgnoreOptions};
+        let temp = TestDir::new("archive-ignore");
+        let source = temp.path().join("source");
+        let sub = source.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        for (name, size) in [
+            ("drop.bin", 5),
+            ("keep.bin", 4),
+            ("save.bin", 7),
+            ("drop.tmp", 1),
+        ] {
+            std::fs::write(sub.join(name), vec![0; size]).unwrap();
+        }
+        let settings = Settings::default();
+        let tar = temp.path().join("out.tar.gz");
+        let zip = temp.path().join("out.zip");
+        for (excludes, limit) in [
+            (vec!["*.tmp", "drop.bin"], None),
+            (vec!["*.tmp", "sub/*.bin :size > 4B"], None),
+            (vec!["*.tmp"], Some("4B".to_owned())),
+        ] {
+            let matcher = IgnoreMatcher::build(
+                &source,
+                &IgnoreOptions {
+                    no_local: true,
+                    no_global: true,
+                    excludes: excludes.into_iter().map(String::from).collect(),
+                    includes: vec!["sub/save.bin".into()],
+                    exclude_larger_than: limit,
+                    ..IgnoreOptions::default()
+                },
+            )
+            .unwrap();
+            let (_, tar_stats) = FileManager::new(&source, &tar, &settings)
+                .compress_path_filtered(CompressionMethod::Gzip, false, Some(&matcher))
+                .unwrap();
+            let (_, zip_stats) = FileManager::new(&source, &zip, &settings)
+                .compress_zip_path_filtered(false, Some(&matcher))
+                .unwrap();
+            for stats in [tar_stats, zip_stats] {
+                assert_eq!((stats.entries, stats.bytes), (2, 6));
+            }
+            let mut archive = tar::Archive::new(GzDecoder::new(File::open(&tar).unwrap()));
+            let mut files = Vec::new();
+            for entry in archive.entries().unwrap() {
+                let entry = entry.unwrap();
+                if entry.header().entry_type().is_file() {
+                    files.push(entry.path().unwrap().into_owned());
+                }
+            }
+            files.sort();
+            let expected = ["source/sub/keep.bin", "source/sub/save.bin"];
+            assert_eq!(files, expected.map(std::path::PathBuf::from));
+            let archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+            let mut names: Vec<_> = archive
+                .file_names()
+                .filter(|name| !name.ends_with('/'))
+                .collect();
+            names.sort();
+            assert_eq!(names, expected);
+        }
     }
 
     #[test]

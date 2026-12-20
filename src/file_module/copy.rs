@@ -109,11 +109,9 @@ fn copy_directory_contents(
         let file_type = entry.file_type()?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-        let metadata = entry.metadata()?;
-
-        if matcher.is_some_and(|matcher| {
-            matcher.is_excluded(&src_path, file_type.is_dir(), metadata.len())
-        }) {
+        if let Some(matcher) = matcher
+            && matcher.excludes_entry(&entry, &src_path, file_type.is_dir())?
+        {
             let previous_entries = stats.entries;
             stats.record(&src_path)?;
             if let Some(bar) = progress {

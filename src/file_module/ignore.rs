@@ -45,6 +45,7 @@ pub struct IgnoreMatcher {
     root: PathBuf,
     canonical_root: PathBuf,
     rules: Vec<Rule>,
+    needs_size: bool,
     descriptions: Vec<String>,
 }
 
@@ -61,6 +62,7 @@ impl IgnoreMatcher {
             root: root.to_path_buf(),
             canonical_root: fs::canonicalize(root)?,
             rules: Vec::new(),
+            needs_size: false,
             descriptions: Vec::new(),
         };
 
@@ -90,7 +92,25 @@ impl IgnoreMatcher {
         for pattern in &options.includes {
             matcher.add_line(&format!("!{pattern}"), "--include")?;
         }
+        matcher.needs_size = matcher
+            .rules
+            .iter()
+            .any(|rule| matches!(rule, Rule::Size { .. }));
         Ok(matcher)
+    }
+
+    pub(super) fn excludes_entry(
+        &self,
+        entry: &fs::DirEntry,
+        path: &Path,
+        is_dir: bool,
+    ) -> Result<bool, FileManagerError> {
+        let size = if self.needs_size && !is_dir {
+            entry.metadata()?.len()
+        } else {
+            0
+        };
+        Ok(self.is_excluded(path, is_dir, size))
     }
 
     pub fn is_excluded(&self, path: &Path, is_dir: bool, size: u64) -> bool {
@@ -110,7 +130,10 @@ impl IgnoreMatcher {
             .strip_prefix(&self.root)
             .or_else(|_| path.strip_prefix(&self.canonical_root))
             .unwrap_or(path);
-        let value = relative.to_string_lossy().replace('\\', "/");
+        let mut value = relative.to_string_lossy();
+        if value.contains('\\') {
+            value = value.replace('\\', "/").into();
+        }
         let mut excluded = false;
         let mut reason = None;
         for (rule, description) in self.rules.iter().zip(&self.descriptions) {
@@ -147,8 +170,7 @@ impl IgnoreMatcher {
             let entry = entry?;
             let path = entry.path();
             let file_type = entry.file_type()?;
-            let metadata = entry.metadata()?;
-            if self.is_excluded(&path, file_type.is_dir(), metadata.len()) {
+            if self.excludes_entry(&entry, &path, file_type.is_dir())? {
                 continue;
             }
             if path == self.root.join(".arkiveignore") {
