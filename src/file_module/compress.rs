@@ -15,6 +15,9 @@ use crate::file_validation::handlers::{
 
 use super::manager::FileManager;
 
+mod zip_buffer;
+use zip_buffer::ZipBuffer;
+
 const ARCHIVE_COPY_BUFFER_BYTES: usize = 128 * 1024;
 const MAX_ZSTD_WORKERS: usize = 4;
 
@@ -270,10 +273,7 @@ impl<'a> FileManager<'a> {
         let staging = create_temp_file_sibling(&final_dst)?;
         let result = (|| {
             let file = fs::File::create(&staging)?;
-            let mut archive = zip::ZipWriter::new(std::io::BufWriter::with_capacity(
-                ARCHIVE_COPY_BUFFER_BYTES,
-                file,
-            ));
+            let mut archive = zip::ZipWriter::new(ZipBuffer::new(file, ARCHIVE_COPY_BUFFER_BYTES));
             let mut buffer = vec![0u8; ARCHIVE_COPY_BUFFER_BYTES];
 
             if source_metadata.is_dir() {
@@ -391,7 +391,7 @@ fn zip_entry_name(path: &Path) -> Result<String, FileManagerError> {
 }
 
 fn append_zip_file(
-    archive: &mut zip::ZipWriter<std::io::BufWriter<fs::File>>,
+    archive: &mut zip::ZipWriter<ZipBuffer<fs::File>>,
     buffer: &mut [u8],
     source: &Path,
     archive_path: &Path,
@@ -415,7 +415,7 @@ fn append_zip_file(
 }
 
 fn append_zip_directory_filtered(
-    archive: &mut zip::ZipWriter<std::io::BufWriter<fs::File>>,
+    archive: &mut zip::ZipWriter<ZipBuffer<fs::File>>,
     buffer: &mut [u8],
     source: &Path,
     archive_path: &Path,
