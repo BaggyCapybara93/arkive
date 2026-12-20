@@ -148,13 +148,13 @@ impl Job {
                 if recursive {
                     let add_timestamp = self.timestamp.unwrap_or(settings.use_timestamp);
                     let copied_path = fm.copy_path(true, add_timestamp)?;
-                    // Only delete source if copy succeeded (destination exists)
-                    if copied_path.exists() {
+                    if !settings.dry_run {
+                        if !copied_path.exists() {
+                            return Err(FileManagerError::InvalidInput(
+                                "Recursive move failed: destination not created".to_string(),
+                            ));
+                        }
                         fm.delete_path(self.source.clone(), true, false)?;
-                    } else {
-                        return Err(FileManagerError::InvalidInput(
-                            "Recursive move failed: destination not created".to_string(),
-                        ));
                     }
                 } else {
                     fm.move_path()?;
@@ -199,6 +199,27 @@ mod tests {
     use crate::settings::Settings;
     use crate::test::TestDir;
     use std::sync::Arc;
+
+    #[test]
+    fn recursive_move_preview_needs_no_existing_destination() {
+        let temp = TestDir::new("batch-move-preview");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("new");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("example"), b"keep").unwrap();
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "work_type": "move", "recursive": true,
+            "source": source, "destination": destination
+        }))
+        .unwrap();
+        job.settings = Some(Arc::new(Settings {
+            dry_run: true,
+            ..Settings::default()
+        }));
+        job.execute(None, None).unwrap();
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(source.join("example")).unwrap(), b"keep");
+    }
 
     #[test]
     fn timestamped_recursive_move_deletes_source_after_copying_actual_destination() {
