@@ -43,6 +43,7 @@ enum Rule {
 
 pub struct IgnoreMatcher {
     root: PathBuf,
+    canonical_root: PathBuf,
     rules: Vec<Rule>,
     descriptions: Vec<String>,
 }
@@ -50,12 +51,15 @@ pub struct IgnoreMatcher {
 impl IgnoreMatcher {
     pub fn build(root: &Path, options: &IgnoreOptions) -> Result<Self, FileManagerError> {
         let root = if root.is_dir() {
-            fs::canonicalize(root)?
+            root
         } else {
-            fs::canonicalize(root.parent().unwrap_or_else(|| Path::new(".")))?
+            root.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
         };
         let mut matcher = Self {
-            root,
+            root: root.to_path_buf(),
+            canonical_root: fs::canonicalize(root)?,
             rules: Vec::new(),
             descriptions: Vec::new(),
         };
@@ -101,7 +105,11 @@ impl IgnoreMatcher {
         if self.is_empty() {
             return (false, None);
         }
-        let relative = path.strip_prefix(&self.root).unwrap_or(path);
+        // Walkers retain the input path, while "ignore check" uses a canonical path.
+        let relative = path
+            .strip_prefix(&self.root)
+            .or_else(|_| path.strip_prefix(&self.canonical_root))
+            .unwrap_or(path);
         let value = relative.to_string_lossy().replace('\\', "/");
         let mut excluded = false;
         let mut reason = None;
@@ -284,7 +292,24 @@ fn glob_regex(pattern: &str) -> Result<Regex, FileManagerError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{glob_regex, parse_size};
+    use super::{IgnoreMatcher, IgnoreOptions, glob_regex, parse_size};
+    use std::path::Path;
+
+    #[test]
+    fn bare_file_and_relative_directory_use_source_relative_ignore_rules() {
+        let options = IgnoreOptions {
+            no_global: true,
+            no_local: true,
+            excludes: vec!["/main.rs".into()],
+            ..IgnoreOptions::default()
+        };
+        IgnoreMatcher::build(Path::new("Cargo.toml"), &options).unwrap();
+        let matcher = IgnoreMatcher::build(Path::new("src"), &options).unwrap();
+        let path = Path::new("src/main.rs");
+        assert!(matcher.is_excluded(path, false, 0));
+        assert!(matcher.is_excluded(&path.canonicalize().unwrap(), false, 0));
+        assert!(!matcher.is_excluded(Path::new("src/nested/main.rs"), false, 0));
+    }
 
     #[test]
     fn gitignore_style_globs_match_expected_paths() {

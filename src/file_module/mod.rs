@@ -19,20 +19,33 @@ use std::path::PathBuf;
 /// Add timestamp to the front of a path
 pub fn add_timestamp_to_path(path: &Path) -> Result<PathBuf, FileManagerError> {
     let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| FileManagerError::InvalidInput("Path is not valid UTF-8".into()))?;
-
-    // Split the path into directory and filename
-    let (dir, file) = path_str
-        .rsplit_once(['/', '\\'])
-        .map(|(d, f)| (d, Some(f)))
-        .unwrap_or((path_str, Some(path_str)));
-
-    let new_filename = format!("{}_{}", timestamp, file.unwrap_or(""));
-
-    Ok(PathBuf::from(format!("{}/{}", dir, new_filename)))
+    let file = path
+        .file_name()
+        .ok_or_else(|| FileManagerError::InvalidInput("Missing destination filename".into()))?;
+    let mut name = std::ffi::OsString::from(format!("{timestamp}_"));
+    name.push(file);
+    Ok(path.with_file_name(name))
 }
 
 pub use error::FileManagerError;
 pub use manager::FileManager;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamped_paths_keep_their_parent() {
+        for path in [Path::new("save.tar.gz"), Path::new("backups/save.tar.gz")] {
+            let stamped = add_timestamp_to_path(path).unwrap();
+            assert_eq!(stamped.parent(), path.parent());
+            assert!(
+                stamped
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with("_save.tar.gz")
+            );
+        }
+    }
+}
