@@ -1,5 +1,7 @@
+use super::storage::{all, profile_path};
 use super::*;
 use crate::test::TestDir;
+use crate::vault::CONTROL;
 
 fn setup(name: &str) -> (TestDir, PathBuf, PathBuf) {
     let temp = TestDir::new(name);
