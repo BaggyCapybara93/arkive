@@ -1,7 +1,17 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use super::manifest::{history, load, totals};
+use super::quota::{load_quota, stored_vault_bytes};
+use super::scan::{ensure_unchanged, scan};
+use super::storage::{hash_file, hex, object_path, publish, store_object};
 use super::*;
 use crate::test::TestDir;
+use crate::vault::{CONTROL, VaultLock};
 
-fn setup(name: &str) -> (TestDir, PathBuf, PathBuf) {
+pub(super) fn setup(name: &str) -> (TestDir, PathBuf, PathBuf) {
     let temp = TestDir::new(name);
     let vault = temp.path().join("vault");
     let saves = temp.path().join("saves");
@@ -11,7 +21,7 @@ fn setup(name: &str) -> (TestDir, PathBuf, PathBuf) {
     (temp, vault, saves)
 }
 
-fn count(root: &Path, area: &str) -> usize {
+pub(super) fn count(root: &Path, area: &str) -> usize {
     fs::read_dir(root.join(CONTROL).join(area)).unwrap().count()
 }
 
@@ -103,170 +113,6 @@ fn empty_directory_is_a_valid_snapshot() {
 }
 
 #[test]
-fn health_reports_orphaned_objects_without_treating_them_as_corrupt() {
-    let (_temp, vault, saves) = setup("snapshot-health");
-    let source = saves.join("save.dat");
-    fs::write(&source, b"referenced").unwrap();
-    create(&vault, &source, None, false).unwrap();
-
-    let orphan_hash = hex(&Sha256::digest(b"orphan"));
-    let orphan = object_path(&vault, &orphan_hash);
-    fs::create_dir(&orphan).unwrap();
-    fs::write(orphan.join("data"), b"orphan").unwrap();
-
-    let audit = audit(&vault).unwrap();
-    assert!(audit.report.issues.is_empty());
-    assert_eq!(audit.report.snapshots, 1);
-    assert_eq!(audit.report.referenced_objects, 1);
-    assert_eq!(audit.report.stored_objects, 2);
-    assert_eq!(audit.report.orphaned_objects, 1);
-    assert_eq!(audit.report.orphaned_bytes, 6);
-    assert_eq!(audit.reclaimable.len(), 1);
-}
-
-#[test]
-fn garbage_collection_dry_run_preserves_orphans_and_real_run_keeps_referenced_objects() {
-    let (_temp, vault, saves) = setup("snapshot-gc");
-    let source = saves.join("save.dat");
-    fs::write(&source, b"referenced").unwrap();
-    create(&vault, &source, None, false).unwrap();
-    let snapshot = history(&vault).unwrap().remove(0);
-    let referenced_hash = match &snapshot.manifest.entries[0] {
-        Entry::File { sha256, .. } => sha256.clone(),
-        Entry::Directory { .. } => panic!("expected file snapshot"),
-    };
-
-    let orphan_hash = hex(&Sha256::digest(b"orphan"));
-    let orphan = object_path(&vault, &orphan_hash);
-    fs::create_dir(&orphan).unwrap();
-    fs::write(orphan.join("data"), b"orphan").unwrap();
-
-    gc(&vault, true, false).unwrap();
-    assert!(orphan.exists());
-    gc(&vault, false, false).unwrap();
-    assert!(!orphan.exists());
-    assert!(object_path(&vault, &referenced_hash).exists());
-}
-
-#[test]
-fn garbage_collection_refuses_to_delete_when_reachability_is_incomplete() {
-    let (_temp, vault, saves) = setup("snapshot-gc-incomplete");
-    let source = saves.join("save.dat");
-    fs::write(&source, b"referenced").unwrap();
-    create(&vault, &source, None, false).unwrap();
-    let snapshot = history(&vault).unwrap().remove(0);
-    let referenced_hash = match &snapshot.manifest.entries[0] {
-        Entry::File { sha256, .. } => sha256.clone(),
-        Entry::Directory { .. } => panic!("expected file snapshot"),
-    };
-    fs::remove_dir_all(object_path(&vault, &referenced_hash)).unwrap();
-
-    let orphan_hash = hex(&Sha256::digest(b"orphan"));
-    let orphan = object_path(&vault, &orphan_hash);
-    fs::create_dir(&orphan).unwrap();
-    fs::write(orphan.join("data"), b"orphan").unwrap();
-
-    assert!(gc(&vault, false, false).is_err());
-    assert!(orphan.exists());
-}
-
-#[test]
-fn prune_keeps_newest_snapshots_and_explicitly_protected_history() {
-    let (_temp, vault, saves) = setup("snapshot-prune");
-    for value in ["one", "two", "three", "four"] {
-        fs::write(saves.join("save.dat"), value).unwrap();
-        create(&vault, &saves, Some(value.into()), false).unwrap();
-    }
-    let snapshots = history(&vault).unwrap();
-    let protected = snapshots[3].id.clone();
-    let expected_removed = snapshots[2].id.clone();
-    let newest = [snapshots[0].id.clone(), snapshots[1].id.clone()];
-
-    let plan = prune_plan(
-        &vault,
-        &snapshots,
-        2,
-        None,
-        std::slice::from_ref(&protected),
-        true,
-    )
-    .unwrap();
-    assert_eq!(plan.report.removed.len(), 1);
-    assert_eq!(plan.report.removed[0].id, expected_removed);
-    assert_eq!(plan.report.retained, 3);
-
-    prune(
-        &vault,
-        2,
-        None,
-        std::slice::from_ref(&protected),
-        false,
-        false,
-    )
-    .unwrap();
-    assert_eq!(count(&vault, "snapshots"), 3);
-    assert!(
-        vault
-            .join(CONTROL)
-            .join("snapshots")
-            .join(protected)
-            .exists()
-    );
-    for id in newest {
-        assert!(vault.join(CONTROL).join("snapshots").join(id).exists());
-    }
-    assert!(
-        !vault
-            .join(CONTROL)
-            .join("snapshots")
-            .join(expected_removed)
-            .exists()
-    );
-}
-
-#[test]
-fn prune_age_removes_only_old_snapshots_beyond_recent_and_protected_retention() {
-    let (_temp, vault, saves) = setup("snapshot-prune-age");
-    for value in ["oldest", "recent", "newest"] {
-        fs::write(saves.join("save.dat"), value).unwrap();
-        create(&vault, &saves, Some(value.into()), false).unwrap();
-    }
-    let mut snapshots = history(&vault).unwrap();
-    let protected = snapshots[1].id.clone();
-    snapshots[1].manifest.created_at = Utc::now() - chrono::Duration::days(10);
-    let plan = prune_plan(&vault, &snapshots, 1, Some(5), &[protected], true).unwrap();
-    assert_eq!(plan.report.removed.len(), 0);
-    let plan = prune_plan(&vault, &snapshots, 1, Some(5), &[], true).unwrap();
-    assert_eq!(plan.report.removed.len(), 1);
-    assert_eq!(plan.report.removed[0].id, snapshots[1].id);
-}
-
-#[test]
-fn prune_dry_run_does_not_delete_snapshots() {
-    let (_temp, vault, saves) = setup("snapshot-prune-dry-run");
-    for value in ["one", "two", "three"] {
-        fs::write(saves.join("save.dat"), value).unwrap();
-        create(&vault, &saves, None, false).unwrap();
-    }
-    let before = history(&vault).unwrap();
-
-    prune(&vault, 1, None, &[], true, false).unwrap();
-
-    assert_eq!(history(&vault).unwrap().len(), before.len());
-}
-
-#[test]
-fn prune_rejects_invalid_or_unknown_protection_requests() {
-    let (_temp, vault, saves) = setup("snapshot-prune-validation");
-    fs::write(saves.join("save.dat"), b"save").unwrap();
-    create(&vault, &saves, None, false).unwrap();
-
-    assert!(prune(&vault, 0, None, &[], true, false).is_err());
-    assert!(prune(&vault, 1, None, &["invalid".into()], true, false).is_err());
-    assert!(prune(&vault, 1, None, &["a".repeat(64)], true, false).is_err());
-}
-
-#[test]
 fn quota_blocks_hard_limit_before_storing_new_objects() {
     let (_temp, vault, saves) = setup("snapshot-quota-hard-limit");
     let source = saves.join("save.dat");
@@ -336,85 +182,6 @@ fn dry_run_quota_warning_never_writes_objects_or_history() {
     create_selected(&vault, Some(&source), None, None, true, false).unwrap();
     assert_eq!(count(&vault, "objects"), 0);
     assert_eq!(count(&vault, "snapshots"), 0);
-}
-
-#[test]
-fn diff_reports_added_modified_and_removed_entries() {
-    let (_temp, vault, saves) = setup("snapshot-diff");
-    fs::write(saves.join("modified.txt"), b"before").unwrap();
-    fs::write(saves.join("removed.txt"), b"removed").unwrap();
-    fs::create_dir(saves.join("removed-empty")).unwrap();
-    create(&vault, &saves, None, false).unwrap();
-    let snapshot = history(&vault).unwrap().remove(0);
-
-    fs::write(saves.join("modified.txt"), b"after").unwrap();
-    fs::remove_file(saves.join("removed.txt")).unwrap();
-    fs::remove_dir(saves.join("removed-empty")).unwrap();
-    fs::write(saves.join("added.txt"), b"added").unwrap();
-    fs::create_dir(saves.join("added-empty")).unwrap();
-
-    let changes = compare_entries(&snapshot.manifest.entries, &scan(&saves).unwrap());
-    assert_eq!(changes.len(), 5);
-    assert!(
-        changes
-            .iter()
-            .any(|change| change.change == ChangeKind::Modified && change.path == "modified.txt")
-    );
-    assert!(
-        changes
-            .iter()
-            .any(|change| change.change == ChangeKind::Removed && change.path == "removed.txt")
-    );
-    assert!(
-        changes
-            .iter()
-            .any(|change| change.change == ChangeKind::Removed && change.path == "removed-empty")
-    );
-    assert!(
-        changes
-            .iter()
-            .any(|change| change.change == ChangeKind::Added && change.path == "added.txt")
-    );
-    assert!(
-        changes
-            .iter()
-            .any(|change| change.change == ChangeKind::Added && change.path == "added-empty")
-    );
-}
-
-#[test]
-fn diff_reports_file_directory_replacements_as_type_changes() {
-    let (_temp, vault, saves) = setup("snapshot-diff-types");
-    fs::write(saves.join("replacement"), b"file").unwrap();
-    create(&vault, &saves, None, false).unwrap();
-    let snapshot = history(&vault).unwrap().remove(0);
-
-    fs::remove_file(saves.join("replacement")).unwrap();
-    fs::create_dir(saves.join("replacement")).unwrap();
-    let changes = compare_entries(&snapshot.manifest.entries, &scan(&saves).unwrap());
-    let change = changes
-        .iter()
-        .find(|change| change.path == "replacement")
-        .unwrap();
-    assert_eq!(change.change, ChangeKind::TypeChanged);
-    assert_eq!(
-        serde_json::to_value(change).unwrap()["change"],
-        "type-changed"
-    );
-}
-
-#[test]
-fn status_uses_the_newest_snapshot() {
-    let (_temp, vault, saves) = setup("snapshot-status");
-    fs::write(saves.join("save.bin"), b"before").unwrap();
-    create(&vault, &saves, Some("before".into()), false).unwrap();
-    fs::write(saves.join("save.bin"), b"after").unwrap();
-    create(&vault, &saves, Some("after".into()), false).unwrap();
-
-    let snapshots = history(&vault).unwrap();
-    let report = build_report(&vault.canonicalize().unwrap(), snapshots.first(), &saves).unwrap();
-    assert_eq!(report.snapshot.as_deref(), Some(snapshots[0].id.as_str()));
-    assert!(report.changes.is_empty());
 }
 
 #[test]
@@ -607,19 +374,6 @@ fn source_changes_are_detected_including_added_and_removed_empty_directories() {
     assert!(ensure_unchanged(&saves, &with_directory).is_err());
     fs::remove_file(saves.join("save")).unwrap();
     assert!(ensure_unchanged(&saves, &expected).is_err());
-}
-
-#[cfg(unix)]
-#[test]
-fn snapshot_open_rejects_final_component_symlink() {
-    use std::os::unix::fs::symlink;
-    let (_temp, _vault, saves) = setup("snapshot-open-symlink");
-    let source = saves.join("save");
-    let link = saves.join("link");
-    fs::write(&source, b"save").unwrap();
-    symlink(&source, &link).unwrap();
-    assert!(open_snapshot_file(&link).is_err());
-    assert_eq!(hash_file(&source, None).unwrap().1, 4);
 }
 
 #[test]
