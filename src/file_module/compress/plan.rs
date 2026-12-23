@@ -2,6 +2,14 @@ use std::path::Path;
 
 use super::{ArchiveFormat, CompressionMethod, FileManagerError};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompressionPreset {
+    Fast,
+    Balanced,
+    Best,
+}
+
 /// Resolve CLI and batch requests identically, including the codec used for
 /// worker budgeting and the format recorded in deployment metadata.
 #[derive(Debug, Clone, Copy)]
@@ -58,7 +66,16 @@ impl CompressionPlan {
         })
     }
 
-    pub fn with_level(mut self, level: Option<u8>) -> Result<Self, FileManagerError> {
+    pub fn with_tuning(
+        mut self,
+        level: Option<u8>,
+        preset: Option<CompressionPreset>,
+    ) -> Result<Self, FileManagerError> {
+        if level.is_some() && preset.is_some() {
+            return Err(FileManagerError::InvalidInput(
+                "Choose either a compression level or a preset".into(),
+            ));
+        }
         let max = match self.method() {
             Some(CompressionMethod::Zstd) => 22,
             Some(CompressionMethod::Lz4) => 12,
@@ -78,7 +95,17 @@ impl CompressionPlan {
                 "{codec} compression level must be between 1 and {max}, got {requested}"
             )));
         }
-        self.level = level;
+        self.level = match preset {
+            Some(CompressionPreset::Fast) => Some(1),
+            Some(CompressionPreset::Balanced) => Some(match self.target {
+                CompressionTarget::Tar(CompressionMethod::Zstd)
+                | CompressionTarget::Standalone(CompressionMethod::Zstd)
+                | CompressionTarget::Container(ArchiveFormat::SevenZip) => 3,
+                _ => 6,
+            }),
+            Some(CompressionPreset::Best) => Some(max),
+            None => level,
+        };
         Ok(self)
     }
 
@@ -143,13 +170,41 @@ mod tests {
                     .unwrap();
             assert_eq!(plan.level(), None);
             for level in [1, max] {
-                assert_eq!(plan.with_level(Some(level)).unwrap().level(), Some(level));
+                assert_eq!(
+                    plan.with_tuning(Some(level), None).unwrap().level(),
+                    Some(level)
+                );
             }
             for level in [0, max + 1] {
                 assert!(
-                    plan.with_level(Some(level)).is_err(),
+                    plan.with_tuning(Some(level), None).is_err(),
                     "{name}, level {level}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn presets_follow_the_resolved_codec() {
+        use CompressionPreset::{Balanced, Best, Fast};
+        for (name, format, expected) in [
+            ("a.gz", None, [1, 6, 9]),
+            ("a.bz2", None, [1, 6, 9]),
+            ("a.xz", None, [1, 6, 9]),
+            ("a.lz4", None, [1, 6, 12]),
+            ("a.zst", None, [1, 3, 22]),
+            ("a.tar.zst", Some(ArchiveFormat::Tar), [1, 3, 22]),
+            ("a.zip", Some(ArchiveFormat::Zip), [1, 6, 9]),
+            ("a.7z", Some(ArchiveFormat::SevenZip), [1, 3, 9]),
+        ] {
+            let plan =
+                CompressionPlan::resolve(Path::new(name), format, None, CompressionMethod::Zstd)
+                    .unwrap();
+            for (preset, level) in [Fast, Balanced, Best].into_iter().zip(expected) {
+                let tuned = plan.with_tuning(None, Some(preset)).unwrap();
+                assert_eq!(tuned.level(), Some(level), "{name} {preset:?}");
+                assert_eq!(tuned.method(), plan.method());
+                assert_eq!(tuned.format(), plan.format());
             }
         }
     }
@@ -176,7 +231,7 @@ mod tests {
             let target = temp.path().join(format!("out-{suffix}"));
             let plan = CompressionPlan::resolve(&dest, format, method, settings.compression_method)
                 .unwrap()
-                .with_level(Some(level))
+                .with_tuning(Some(level), None)
                 .unwrap();
             FileManager::new(&source, &dest, &settings)
                 .compress_filtered(plan, false, None)

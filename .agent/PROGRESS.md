@@ -1,21 +1,23 @@
 # Latest agent handoff
 
-## Compression levels
+## Compression levels and presets
 
 ### Changes
 
-- Added per-command `--level` and batch `compression_level` for tar, standalone
-  streams, ZIP and 7z. Validation uses the resolved codec. Defaults are unchanged.
-- Added liblz4 for explicit LZ4 levels. Zstandard levels 20–22 run single-threaded
-  to limit memory use. Documented the CLI and batch options.
+- Added numeric levels in `96503b9`, then added `--preset fast|balanced|best`
+  and the matching `--fast`, `--balanced` and `--best` shortcuts.
+- CLI and batch jobs share [codec-specific levels](../docs/file-operations.md#compression-levels-and-presets).
+  Batch jobs accept `compression_level` or `compression_preset`. Conflicting
+  options fail before execution. Omitting both keeps the existing defaults.
 
 ### Verification
 
-All 230 tests, formatting, Clippy with warnings denied and whitespace checks
-passed. Read CLI output with gzip, bzip2, xz, zstd, lz4, Python zipfile and
-macOS bsdtar. Confirmed an invalid dry run left no output.
+All 234 tests, formatting, Clippy with warnings denied and whitespace checks
+passed. Verified external decoding of all seven formats on macOS, checked
+bzip2 headers for each preset through the CLI and batch runner, and checked
+dry runs, batch plans, conflicting options and the JSON documentation examples.
 
 ### Remaining work
 
-Add named presets in a separate commit. Windows and Linux interoperability
-remain untested.
+Windows and Linux interoperability remain untested. High compression levels
+can use substantial memory per job, especially in concurrent batches.

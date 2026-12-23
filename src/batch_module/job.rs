@@ -1,5 +1,5 @@
 use crate::file_module::cleanup::CleanupOptions;
-use crate::file_module::compress::{CompressionMethod, CompressionPlan};
+use crate::file_module::compress::{CompressionMethod, CompressionPlan, CompressionPreset};
 use crate::file_module::{FileManager, FileManagerError};
 use crate::settings::Settings;
 use indicatif::{MultiProgress, ProgressBar};
@@ -86,6 +86,8 @@ pub struct Job {
     pub compression_method: Option<BatchCompressionMethod>,
     #[serde(alias = "level")]
     pub compression_level: Option<u8>,
+    #[serde(alias = "preset")]
+    pub compression_preset: Option<CompressionPreset>,
     pub archive_format: Option<BatchArchiveFormat>,
     pub timestamp: Option<bool>, // Add timestamp prefix to destination filename
     #[serde(skip)]
@@ -104,7 +106,7 @@ impl Job {
                 .unwrap_or_default()
                 .compression_method,
         )?
-        .with_level(self.compression_level)
+        .with_tuning(self.compression_level, self.compression_preset)
     }
 
     pub(super) fn codec(&self) -> Option<CompressionMethod> {
@@ -120,9 +122,9 @@ impl Job {
         }
         if matches!(self.work_type, WorkType::Compress) {
             self.compression_plan()?;
-        } else if self.compression_level.is_some() {
+        } else if self.compression_level.is_some() || self.compression_preset.is_some() {
             return Err(FileManagerError::InvalidInput(
-                "compression_level requires a compress job".into(),
+                "compression_level and compression_preset require a compress job".into(),
             ));
         }
         Ok(())
@@ -242,6 +244,7 @@ mod tests {
             cleanup: None,
             compression_method: None,
             compression_level: None,
+            compression_preset: None,
             archive_format: None,
             timestamp: Some(true),
             settings: Some(Arc::new(settings)),
@@ -285,6 +288,33 @@ mod tests {
         assert_eq!(&std::fs::read(&dest).unwrap()[..4], b"BZh3");
         job.work_type = WorkType::Copy;
         assert!(job.validate().is_err());
+    }
+
+    #[test]
+    fn batch_presets_apply_to_compression_only_and_reject_conflicts() {
+        let temp = TestDir::new("batch-preset");
+        let source = temp.path().join("data");
+        let dest = temp.path().join("data.bz2");
+        std::fs::write(&source, b"data").unwrap();
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "work_type": "compress", "source": source, "destination": dest,
+            "compression_preset": "best", "level": 1
+        }))
+        .unwrap();
+        job.settings = Some(Arc::new(Settings::default()));
+        assert!(job.execute(None, None).is_err());
+        assert!(!dest.exists());
+        job.compression_level = None;
+        job.execute(None, None).unwrap();
+        assert_eq!(&std::fs::read(&dest).unwrap()[..4], b"BZh9");
+        job.work_type = WorkType::Copy;
+        assert!(job.validate().is_err());
+        assert!(
+            serde_json::from_str::<Job>(
+                r#"{"work_type":"compress","source":"data","preset":"unknown"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -347,6 +377,7 @@ mod tests {
             cleanup: None,
             compression_method: None,
             compression_level: None,
+            compression_preset: None,
             archive_format: Some(BatchArchiveFormat::Zip),
             timestamp: None,
             settings: Some(Arc::new(Settings::default())),
@@ -384,6 +415,7 @@ mod tests {
             }),
             compression_method: None,
             compression_level: None,
+            compression_preset: None,
             archive_format: None,
             timestamp: None,
             settings: Some(Arc::new(Settings::default())),
@@ -415,6 +447,7 @@ mod tests {
             cleanup: Some(BatchCleanup::default()),
             compression_method: None,
             compression_level: None,
+            compression_preset: None,
             archive_format: None,
             timestamp: None,
             settings: Some(Arc::new(Settings::default())),

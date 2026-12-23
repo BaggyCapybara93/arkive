@@ -42,30 +42,38 @@ arkive copy --recursive myproject/ backup/myproject/ --metadata
 ## Compress
 
 ```text
-arkive compress [--format <FORMAT>] [--method <METHOD>] [--level <N>] <SRC> <DEST>
+arkive compress [--format <FORMAT>] [--method <METHOD>] [--level <N> | --preset <PRESET>] <SRC> <DEST>
 ```
 
-### Compression levels
+### Compression levels and presets
 
-Use `--level` to tune compression for a single command. Lower levels favor
+Use `--level` for an exact level or select a preset with `--preset fast`,
+`--preset balanced`, or `--preset best`. The shortcuts `--fast`, `--balanced`,
+and `--best` work the same way. Choose only one option per command.
+Omitting all of them keeps the existing defaults.
+
+Presets keep the selected codec and adjust its level. Lower levels favor
 speed. Higher levels can save space at the cost of extra time and memory.
-The selected codec determines the allowed range for archives and single files.
+These values apply to both archives and single files.
 
-| Codec | Levels | Default |
-| --- | --- | --- |
-| gzip, bzip2, XZ, ZIP (Deflate) | 1–9 | 6 |
-| 7z (LZMA2) | 1–9 | 3 |
-| Zstandard | 1–22 | 3 |
-| LZ4 | 1–12 | `lz4_flex` default |
+| Codec | Levels | Default | Fast | Balanced | Best |
+| --- | --- | --- | --- | --- | --- |
+| gzip, bzip2, XZ, ZIP (Deflate) | 1–9 | 6 | 1 | 6 | 9 |
+| 7z (LZMA2) | 1–9 | 3 | 1 | 3 | 9 |
+| Zstandard | 1–22 | 3 | 1 | 3 | 22 |
+| LZ4 | 1–12 | `lz4_flex` default | 1 | 6 | 12 |
 
 ```bash
 arkive compress --level 1 server.log server.log.gz
 arkive compress --method zstd --level 12 data/ backup/data.tar.zst
 arkive compress --format 7z --level 5 saves/ backup/saves.7z
+arkive compress --fast server.log server.log.lz4
+arkive compress --method zstd --preset balanced data/ backup/data.tar.zst
+arkive compress --format zip --best data/ backup/data.zip
 ```
 
 Arkive checks the range even during a dry run. ZIP levels affect only Deflate
-entries. Explicit LZ4 levels use liblz4 and produce standard LZ4 frames.
+entries. LZ4 levels and presets use liblz4 and produce standard LZ4 frames.
 Zstandard levels 20–22 run single-threaded to limit memory use. Allow extra
 memory for high levels, especially when running several jobs at once.
 

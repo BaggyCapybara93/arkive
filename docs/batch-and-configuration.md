@@ -43,14 +43,16 @@ array. Supported `work_type` values are `move`, `copy`, `compress`, and
       "work_type": "compress",
       "source": "server.log",
       "destination": "backup/server.log.zst",
-      "archive_format": "standalone"
+      "archive_format": "standalone",
+      "compression_preset": "fast"
     }
   ]
 }
 ```
 
 Operations may use `source`, `destination`, `recursive`, `timestamp`,
-`compression_method`, `compression_level`, `archive_format`, and `cleanup`.
+`compression_method`, `compression_level`, `compression_preset`, `archive_format`,
+and `cleanup`.
 
 - A destination ending in `.gz`, `.zst`, `.lz4`, `.xz`, or `.bz2` selects
   standalone compression for a single regular file. You can also specify
@@ -60,9 +62,11 @@ Operations may use `source`, `destination`, `recursive`, `timestamp`,
   configured compression method applies unless the job sets `compression_method`.
 - Set `archive_format` to `zip` or `7z` for those containers. Omit
   `compression_method` for both.
-- Only `compress` jobs accept an integer `compression_level` (alias `level`).
-  Arkive checks the [codec's range](file-operations.md#compression-levels)
-  before execution, including during `--plan`.
+- A `compress` job can specify an integer `compression_level` (alias `level`)
+  or a `compression_preset` (alias `preset`) of `fast`, `balanced`, or `best`.
+  Arkive checks [levels and presets](file-operations.md#compression-levels-and-presets)
+  before execution, including during `--plan`. It rejects jobs that specify
+  both options or use either option on another operation.
 
 `cleanup` is an optional object that runs only the named cleanup actions after
 its job succeeds. A bare `true` is intentionally not accepted: emptying the

@@ -187,6 +187,7 @@ mod tests {
             cleanup: None,
             compression_method: None,
             compression_level: None,
+            compression_preset: None,
             archive_format: None,
             timestamp: None,
             settings: None,

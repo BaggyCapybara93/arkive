@@ -19,9 +19,9 @@ mod plan;
 mod seven_zip;
 mod standalone;
 mod zip_buffer;
-pub use plan::CompressionPlan;
 use plan::CompressionTarget;
 pub(super) use plan::standalone_method;
+pub use plan::{CompressionPlan, CompressionPreset};
 use zip_buffer::ZipBuffer;
 
 const ARCHIVE_COPY_BUFFER_BYTES: usize = 128 * 1024;
