@@ -5,6 +5,11 @@ edition = "2024"
 license = "0BSD"
 
 [dependencies]
+aead-stream = { version = "0.6", features = ["alloc"] }
+argon2 = { version = "0.5.3", features = ["zeroize"] }
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+zeroize = "1"
 bzip2 = "0.6.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.1", features = ["derive"] }
@@ -27,6 +32,8 @@ zstd = { version = "0.13.3", features = ["zstdmt"] }
 rustls = "0.23"
 rustls-pemfile = "2"
 subtle = "2"
+rpassword = "7.5.5"
+tempfile = "3.27.0"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.4", features = ["fs", "process"] }

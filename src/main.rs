@@ -1,6 +1,7 @@
 mod batch_module;
 mod cli;
 mod config_module;
+mod encryption;
 mod error;
 mod file_module;
 mod file_validation;
@@ -22,13 +23,15 @@ fn main() -> Result<(), AppError> {
     let dry_run_requested = cli.dry_run;
 
     let config_manager = ConfigManager::new()?;
-    let is_read_only_command = matches!(
+    let skip_config_creation = matches!(
         cli.command,
         crate::cli::Command::Config { .. }
+            | crate::cli::Command::Encrypt { .. }
+            | crate::cli::Command::Decrypt { .. }
             | crate::cli::Command::Batch { plan: true, .. }
             | crate::cli::Command::Remote { .. }
     );
-    if !cli.dry_run && !is_read_only_command {
+    if !cli.dry_run && !skip_config_creation {
         config_manager.create_default_config()?;
     }
 

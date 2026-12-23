@@ -28,6 +28,10 @@ filesystem vault.
 
 ## Encryption and accounts
 
+- Add optional hybrid post-quantum recipient encryption for standalone files
+  and archives, including key generation and recovery across versions.
+- Review the standalone encryption format and test recovery independently
+  before recommending it for irreplaceable backups.
 - Use envelope encryption with a random vault key.
 - Support password unlock using an Argon2id-derived key.
 - Support passkey unlock where WebAuthn PRF is available; keep password and

@@ -137,6 +137,58 @@ arkive compress data/ backup/data.tar.zst --metadata
 Timestamped destination names are controlled by the `use_timestamp`
 configuration setting. There is no separate `--timestamp` option.
 
+## Standalone encryption
+
+Use `encrypt` on a single regular file or an existing archive. For a directory,
+create the archive first. Decryption restores the original bytes. Extract the
+restored archive separately.
+
+```bash
+arkive encrypt notes.txt notes.txt.arkenc
+arkive decrypt notes.txt.arkenc restored.txt
+
+arkive compress --method zstd saves/ saves.tar.zst
+arkive encrypt saves.tar.zst saves.tar.zst.arkenc
+arkive decrypt saves.tar.zst.arkenc recovered.tar.zst
+arkive extract recovered.tar.zst restored-saves/
+```
+
+Arkive prompts in a terminal with input hidden and asks for confirmation when
+encrypting. Use a long, unique password and keep it in a password manager.
+There is no password reset. Test a restore and keep an independent backup.
+The Arkive format is new and has not undergone independent security review.
+
+### Storage and recovery
+
+- Use a new destination in an existing, trusted directory. Arkive keeps the
+  source, including any plaintext archive. The output filename, approximate
+  size and separate `.arkive.json` sidecars remain visible.
+- Arkive stages output in the destination directory and publishes decrypted
+  files only after authentication succeeds. An interrupted process can leave
+  temporary plaintext behind. On Unix, new files are owner-only.
+- `arkive --dry-run encrypt notes.txt notes.txt.arkenc` checks paths without
+  prompting or writing. Decryption previews inspect the header without
+  authenticating the contents.
+- These commands are independent of vault storage and native ZIP or 7z
+  passwords. For `.age` files from the earlier prototype, use an age-compatible
+  tool with the original password or private key. Renaming a file cannot
+  convert it.
+
+### Arkive encryption format v1
+
+The recommended extension is `.arkenc`. The 43-byte header starts with ASCII
+`ARKENC`, followed by bytes `00 01` (hex), a random 16-byte salt and a random
+19-byte stream nonce. The password is encoded as UTF-8 without normalization.
+Argon2id v1.3 derives a 32-byte key with 65,536 KiB of memory, three passes
+and four lanes. These costs are fixed for v1.
+
+The payload uses RustCrypto STREAM BE32 with XChaCha20-Poly1305. Each record
+authenticates the entire header as associated data. The nonce suffix is a
+four-byte big-endian counter starting at zero and a one-byte final flag
+(0 or 1). Each full record contains 256 KiB of ciphertext and a 16-byte tag.
+A mandatory final record contains less than 256 KiB and its own tag. Empty
+files and exact multiples of 256 KiB end with a tag over empty plaintext.
+
 ## Extract
 
 ```text

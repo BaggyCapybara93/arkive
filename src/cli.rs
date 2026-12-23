@@ -213,6 +213,12 @@ pub enum Command {
     /// Compress one file directly or create a tar, ZIP, or 7z archive
     Compress(CompressArgs),
 
+    /// Password-encrypt a file or archive into a new Arkive file (.arkenc)
+    Encrypt { src: PathBuf, dest: PathBuf },
+
+    /// Decrypt a password-protected Arkive file into a new file
+    Decrypt { src: PathBuf, dest: PathBuf },
+
     /// Extract an archive into a new directory or decompress a stream into a new file
     Extract {
         /// Archive or compressed file
@@ -1152,6 +1158,8 @@ pub fn cli_handler(
             ignore,
         } => handle_copy(&src, &dest, recursive, metadata, &ignore, settings),
         Command::Compress(args) => handle_compress(&args, settings),
+        Command::Encrypt { src, dest } => crate::encryption::encrypt(&src, &dest, settings.dry_run),
+        Command::Decrypt { src, dest } => crate::encryption::decrypt(&src, &dest, settings.dry_run),
         Command::Extract {
             archive,
             destination,
