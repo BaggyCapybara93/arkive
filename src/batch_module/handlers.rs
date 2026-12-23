@@ -37,7 +37,7 @@ fn dominant_zstd_job(jobs: &[Job]) -> Option<usize> {
     const LARGE: u64 = 16 * 1024 * 1024;
     let mut large = None;
     for (index, job) in jobs.iter().enumerate() {
-        if job.tar_method() != Some(CompressionMethod::Zstd) {
+        if job.codec() != Some(CompressionMethod::Zstd) {
             continue;
         }
         let metadata = fs::symlink_metadata(&job.source).ok()?;
@@ -131,7 +131,7 @@ impl BatchHandler {
         let mut submission_error = None;
         for (index, job) in self.commands.iter().enumerate() {
             let mut job = job.clone();
-            if job.tar_method() == Some(CompressionMethod::Zstd)
+            if job.codec() == Some(CompressionMethod::Zstd)
                 && let Some(settings) = &mut job.settings
             {
                 Arc::make_mut(settings).zstd_workers = Some(zstd_workers(index));

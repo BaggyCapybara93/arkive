@@ -15,8 +15,12 @@ use crate::file_validation::handlers::{
 
 use super::manager::FileManager;
 
+mod plan;
 mod seven_zip;
+mod standalone;
 mod zip_buffer;
+pub use plan::CompressionPlan;
+pub(super) use plan::standalone_method;
 use zip_buffer::ZipBuffer;
 
 const ARCHIVE_COPY_BUFFER_BYTES: usize = 128 * 1024;
@@ -57,6 +61,7 @@ pub enum ArchiveFormat {
     Zip,
     #[serde(rename = "7z")]
     SevenZip,
+    Standalone,
 }
 
 impl FromStr for ArchiveFormat {
@@ -67,8 +72,9 @@ impl FromStr for ArchiveFormat {
             "tar" => Ok(ArchiveFormat::Tar),
             "zip" => Ok(ArchiveFormat::Zip),
             "7z" => Ok(ArchiveFormat::SevenZip),
+            "standalone" => Ok(ArchiveFormat::Standalone),
             _ => Err(format!(
-                "Invalid archive format: {s}. Use 'tar', 'zip', or '7z'."
+                "Invalid archive format: {s}. Use 'tar', 'zip', '7z', or 'standalone'."
             )),
         }
     }
@@ -92,48 +98,60 @@ impl FromStr for CompressionMethod {
     }
 }
 
-// Finalize each codec explicitly so errors are reported before the archive is installed.
 fn write_compressed_tar<W: Write>(
     method: CompressionMethod,
     output: W,
     zstd_workers: u32,
     append: impl FnOnce(&mut tar::Builder<&mut dyn Write>) -> Result<(), FileManagerError>,
 ) -> Result<(), FileManagerError> {
-    let write_tar = |writer: &mut dyn Write| -> Result<(), FileManagerError> {
+    write_encoded(method, output, zstd_workers, false, |writer| {
         let mut tar = tar::Builder::new(writer);
         append(&mut tar)?;
         tar.finish()?;
         Ok(())
-    };
+    })
+}
+
+// Finish every codec before publication. Standalone streams also enable the
+// optional integrity checks available in Zstandard and LZ4.
+fn write_encoded<W: Write>(
+    method: CompressionMethod,
+    output: W,
+    zstd_workers: u32,
+    checksum: bool,
+    write_content: impl FnOnce(&mut dyn Write) -> Result<(), FileManagerError>,
+) -> Result<(), FileManagerError> {
     match method {
         CompressionMethod::Gzip => {
             let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::default());
-            write_tar(&mut encoder)?;
+            write_content(&mut encoder)?;
             encoder.finish()?;
         }
         CompressionMethod::Zstd => {
             let mut encoder = zstd::Encoder::new(output, 3)?;
+            encoder.include_checksum(checksum)?;
             if zstd_workers > 0 {
                 encoder.multithread(zstd_workers)?;
             }
-            write_tar(&mut encoder)?;
+            write_content(&mut encoder)?;
             encoder.finish()?;
         }
         CompressionMethod::Lz4 => {
-            let frame =
-                lz4_flex::frame::FrameInfo::new().block_size(lz4_flex::frame::BlockSize::Max1MB);
+            let frame = lz4_flex::frame::FrameInfo::new()
+                .block_size(lz4_flex::frame::BlockSize::Max1MB)
+                .content_checksum(checksum);
             let mut encoder = lz4_flex::frame::FrameEncoder::with_frame_info(frame, output);
-            write_tar(&mut encoder)?;
+            write_content(&mut encoder)?;
             encoder.finish().map_err(std::io::Error::from)?;
         }
         CompressionMethod::Xz => {
             let mut encoder = xz2::write::XzEncoder::new(output, 6);
-            write_tar(&mut encoder)?;
+            write_content(&mut encoder)?;
             encoder.finish()?;
         }
         CompressionMethod::Bzip2 => {
             let mut encoder = bzip2::write::BzEncoder::new(output, bzip2::Compression::default());
-            write_tar(&mut encoder)?;
+            write_content(&mut encoder)?;
             encoder.finish()?;
         }
     }
@@ -141,7 +159,27 @@ fn write_compressed_tar<W: Write>(
 }
 
 impl<'a> FileManager<'a> {
-    /// Compress a file or directory into a gzip-, Zstandard-, LZ4-, XZ-, or bzip2-compressed tar archive.
+    pub fn compress_filtered(
+        &self,
+        plan: CompressionPlan,
+        add_timestamp: bool,
+        matcher: Option<&IgnoreMatcher>,
+    ) -> Result<(std::path::PathBuf, IgnoreStats), FileManagerError> {
+        match plan {
+            CompressionPlan::Tar(method) => {
+                self.compress_path_filtered(method, add_timestamp, matcher)
+            }
+            CompressionPlan::Standalone(method) => {
+                let output = self.compress_standalone(method, add_timestamp)?;
+                Ok((output, IgnoreStats::default()))
+            }
+            CompressionPlan::Container(format) => {
+                self.compress_container_filtered(format, add_timestamp, matcher)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn compress_path(
         &self,
         method: CompressionMethod,
@@ -261,10 +299,8 @@ impl<'a> FileManager<'a> {
                 }
                 "7z"
             }
-            ArchiveFormat::Tar => {
-                return Err(FileManagerError::InvalidInput(
-                    "Tar requires a compression method".into(),
-                ));
+            ArchiveFormat::Tar | ArchiveFormat::Standalone => {
+                return Err(FileManagerError::InvalidInput("Expected ZIP or 7z".into()));
             }
         };
         let source_metadata = fs::symlink_metadata(src)?;
@@ -310,7 +346,7 @@ impl<'a> FileManager<'a> {
                     buffer: vec![0; ARCHIVE_COPY_BUFFER_BYTES],
                 },
                 ArchiveFormat::SevenZip => ContainerWriter::SevenZip(seven_zip::Writer::new(file)?),
-                ArchiveFormat::Tar => unreachable!(),
+                ArchiveFormat::Tar | ArchiveFormat::Standalone => unreachable!(),
             };
             writer.append(
                 src,

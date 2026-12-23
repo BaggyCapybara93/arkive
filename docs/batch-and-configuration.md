@@ -37,15 +37,28 @@ array. Supported `work_type` values are `move`, `copy`, `compress`, and
       "source": "portable-saves/",
       "destination": "backup/portable-saves.zip",
       "archive_format": "zip"
+    },
+    {
+      "work_type": "compress",
+      "source": "server.log",
+      "destination": "backup/server.log.zst",
+      "archive_format": "standalone"
     }
   ]
 }
 ```
 
 Operations may use `source`, `destination`, `recursive`, `timestamp`,
-`compression_method`, `archive_format`, and `cleanup`. `archive_format` is
-`tar` by default. Use `zip` for Deflate ZIP or `7z` for LZMA2 with a `.7z` destination.
-`compression_method` applies only to tar jobs.
+`compression_method`, `archive_format`, and `cleanup`.
+
+- A destination ending in `.gz`, `.zst`, `.lz4`, `.xz`, or `.bz2` selects
+  standalone compression for a single regular file. You can also specify
+  `"archive_format": "standalone"`. The suffix sets the codec and any explicit
+  `compression_method` must match.
+- Compound suffixes such as `.tar.zst` keep the default tar behavior. The
+  configured compression method applies unless the job sets `compression_method`.
+- Set `archive_format` to `zip` or `7z` for those containers. Omit
+  `compression_method` for both.
 
 `cleanup` is an optional object that runs only the named cleanup actions after
 its job succeeds. A bare `true` is intentionally not accepted: emptying the

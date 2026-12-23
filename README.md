@@ -10,6 +10,7 @@ and local-first game-save storage.
 
 - Copy and move files or directory trees with transactional installation
 - Create gzip, Zstandard, LZ4, XZ, or bzip2 tar archives, plus ZIP and 7z archives
+- Compress and decompress single files directly with gzip, Zstandard, LZ4, XZ, or bzip2
 - Extract supported archives into a new directory without backup metadata
 - Create portable backup metadata and deploy backups safely
 - Rename, remove, deduplicate, and clean up files

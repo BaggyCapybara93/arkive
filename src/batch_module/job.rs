@@ -1,5 +1,5 @@
 use crate::file_module::cleanup::CleanupOptions;
-use crate::file_module::compress::CompressionMethod;
+use crate::file_module::compress::{CompressionMethod, CompressionPlan};
 use crate::file_module::{FileManager, FileManagerError};
 use crate::settings::Settings;
 use indicatif::{MultiProgress, ProgressBar};
@@ -91,29 +91,32 @@ pub struct Job {
 }
 
 impl Job {
-    pub(super) fn tar_method(&self) -> Option<CompressionMethod> {
-        if !matches!(self.work_type, WorkType::Compress)
-            || self.archive_format.unwrap_or_default() != BatchArchiveFormat::Tar
-        {
+    fn compression_plan(&self) -> Result<CompressionPlan, FileManagerError> {
+        CompressionPlan::resolve(
+            self.destination.as_deref().unwrap_or(&self.source).as_ref(),
+            self.archive_format,
+            self.compression_method.clone().map(Into::into),
+            self.settings
+                .as_deref()
+                .copied()
+                .unwrap_or_default()
+                .compression_method,
+        )
+    }
+
+    pub(super) fn codec(&self) -> Option<CompressionMethod> {
+        if !matches!(self.work_type, WorkType::Compress) {
             return None;
         }
-        self.compression_method
-            .clone()
-            .map(Into::into)
-            .or_else(|| self.settings.as_ref().map(|s| s.compression_method))
+        self.compression_plan().ok()?.method()
     }
 
     pub(crate) fn validate(&self) -> Result<(), FileManagerError> {
         if let Some(cleanup) = &self.cleanup {
             cleanup.options()?;
         }
-        if matches!(&self.work_type, WorkType::Compress)
-            && self.archive_format.unwrap_or_default() != BatchArchiveFormat::Tar
-            && self.compression_method.is_some()
-        {
-            return Err(FileManagerError::InvalidInput(
-                "compression_method applies only to tar batch archives".into(),
-            ));
+        if matches!(self.work_type, WorkType::Compress) {
+            self.compression_plan()?;
         }
         Ok(())
     }
@@ -161,15 +164,7 @@ impl Job {
             }
             WorkType::Compress => {
                 let add_timestamp = self.timestamp.unwrap_or(settings.use_timestamp);
-                if let Some(method) = self.tar_method() {
-                    fm.compress_path(method, add_timestamp)?;
-                } else {
-                    fm.compress_container_filtered(
-                        self.archive_format.unwrap_or_default(),
-                        add_timestamp,
-                        None,
-                    )?;
-                }
+                fm.compress_filtered(self.compression_plan()?, add_timestamp, None)?;
             }
             WorkType::Rename => fm.rename_path()?,
         }
@@ -261,6 +256,26 @@ mod tests {
             std::fs::read(timestamped_destinations[0].join("file.txt")).unwrap(),
             b"move me"
         );
+    }
+
+    #[test]
+    fn standalone_batch_infers_zstd_and_checks_method_before_execution() {
+        let temp = TestDir::new("batch-standalone");
+        let source = temp.path().join("log");
+        let destination = temp.path().join("log.zst");
+        std::fs::write(&source, b"single file").unwrap();
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "work_type": "compress", "source": source, "destination": destination
+        }))
+        .unwrap();
+        job.settings = Some(Arc::new(Settings::default()));
+        assert_eq!(job.codec(), Some(super::CompressionMethod::Zstd));
+        job.execute(None, None).unwrap();
+        let file = std::fs::File::open(&destination).unwrap();
+        assert_eq!(zstd::decode_all(file).unwrap(), b"single file");
+        job.archive_format = Some(BatchArchiveFormat::Standalone);
+        job.compression_method = Some(super::BatchCompressionMethod::Xz);
+        assert!(job.validate().is_err());
     }
 
     #[test]

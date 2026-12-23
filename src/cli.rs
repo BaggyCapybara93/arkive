@@ -2,7 +2,7 @@ use crate::batch_module::BatchHandler;
 use crate::error::AppError;
 use crate::file_module::FileManager;
 use crate::file_module::cleanup;
-use crate::file_module::compress::{ArchiveFormat, CompressionMethod};
+use crate::file_module::compress::{ArchiveFormat, CompressionMethod, CompressionPlan};
 use crate::file_module::deploy::{self, BackupKind};
 use crate::file_module::ignore::{IgnoreMatcher, IgnoreOptions};
 use crate::file_module::organize;
@@ -152,7 +152,7 @@ pub enum Command {
         ignore: IgnoreArgs,
     },
 
-    /// Compress a file or directory into a tar, ZIP, or 7z archive
+    /// Compress one file directly or create a tar, ZIP, or 7z archive
     Compress {
         /// Source path
         src: PathBuf,
@@ -163,7 +163,7 @@ pub enum Command {
         #[arg(long, help = "Compression method (gzip, zstd, lz4, xz, or bzip2)", value_parser = value_parser!(CompressionMethod))]
         method: Option<CompressionMethod>,
 
-        #[arg(long, help = "Archive format (tar, zip, or 7z; default: tar)", value_parser = value_parser!(ArchiveFormat))]
+        #[arg(long, help = "Format (tar, zip, 7z, standalone). Plain .gz, .zst, .lz4, .xz and .bz2 suffixes select standalone by default.", value_parser = value_parser!(ArchiveFormat))]
         format: Option<ArchiveFormat>,
 
         /// Save portable metadata so this archive can be deployed later
@@ -174,11 +174,11 @@ pub enum Command {
         ignore: IgnoreArgs,
     },
 
-    /// Extract an archive into a new directory without backup metadata
+    /// Extract an archive into a new directory or decompress a stream into a new file
     Extract {
-        /// Archive to extract
+        /// Archive or compressed file
         archive: PathBuf,
-        /// New destination directory
+        /// New destination directory for archives, or filename for standalone streams
         destination: PathBuf,
     },
 
@@ -653,38 +653,15 @@ fn handle_compress(
     let original = std::fs::canonicalize(src)?;
     let matcher = IgnoreMatcher::build(src, &IgnoreOptions::from(ignore_args))?;
     let fm = FileManager::new(src, dest, settings);
-    let archive_format = format.unwrap_or_default();
-    let (backup, ignored, compression_method) = match archive_format {
-        ArchiveFormat::Tar => {
-            let compression_method = method.unwrap_or(settings.compression_method);
-            let (backup, ignored) = fm.compress_path_filtered(
-                compression_method,
-                settings.use_timestamp,
-                Some(&matcher),
-            )?;
-            (backup, ignored, Some(compression_method))
-        }
-        ArchiveFormat::Zip | ArchiveFormat::SevenZip => {
-            if method.is_some() {
-                return Err(AppError::InvalidInput(
-                    "--method applies only to the tar archive format".into(),
-                ));
-            }
-            let (backup, ignored) = fm.compress_container_filtered(
-                archive_format,
-                settings.use_timestamp,
-                Some(&matcher),
-            )?;
-            (backup, ignored, None)
-        }
-    };
+    let plan = CompressionPlan::resolve(dest, format, method, settings.compression_method)?;
+    let (backup, ignored) = fm.compress_filtered(plan, settings.use_timestamp, Some(&matcher))?;
     print_ignore_summary(&ignored, settings);
     if metadata && !settings.dry_run {
         deploy::save_compressed_manifest_with_ignores(
             &original,
             &backup,
-            compression_method,
-            archive_format,
+            plan.method(),
+            plan.format(),
             matcher.descriptions(),
         )?;
     }

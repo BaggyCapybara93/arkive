@@ -21,6 +21,7 @@ use crate::file_module::ops::{
 use crate::settings::Settings;
 
 mod seven_zip;
+mod standalone;
 
 const MAX_ARCHIVE_ENTRIES: u64 = 100_000;
 const MAX_ARCHIVE_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -232,20 +233,30 @@ pub fn deploy(
             }
         }
         BackupKind::Compress => match manifest.archive_format {
-            ArchiveFormat::Tar => restore_archive(
-                backup,
-                &target,
-                manifest.compression_method.ok_or_else(|| {
+            ArchiveFormat::Tar | ArchiveFormat::Standalone => {
+                let method = manifest.compression_method.ok_or_else(|| {
                     FileManagerError::InvalidInput(
                         "Compression method missing from metadata".into(),
                     )
-                })?,
-                force,
-            )?,
-            ArchiveFormat::Zip => restore_container(backup, &target, force, extract_zip_file)?,
-            ArchiveFormat::SevenZip => {
-                restore_container(backup, &target, force, seven_zip::extract)?
+                })?;
+                if manifest.archive_format == ArchiveFormat::Standalone {
+                    standalone::restore(backup, &target, method, force)?;
+                } else {
+                    restore_archive(backup, &target, method, force)?;
+                }
             }
+            ArchiveFormat::Zip => restore_container(
+                backup,
+                &target,
+                RestoreMode::Deploy { force },
+                extract_zip_file,
+            )?,
+            ArchiveFormat::SevenZip => restore_container(
+                backup,
+                &target,
+                RestoreMode::Deploy { force },
+                seven_zip::extract,
+            )?,
         },
     }
 
@@ -573,6 +584,7 @@ enum ExtractFormat {
     Tar(Option<CompressionMethod>),
     Zip,
     SevenZip,
+    Standalone(CompressionMethod),
 }
 
 fn infer_extract_format(path: &Path) -> Result<ExtractFormat, FileManagerError> {
@@ -597,6 +609,8 @@ fn infer_extract_format(path: &Path) -> Result<ExtractFormat, FileManagerError> 
         ExtractFormat::Zip
     } else if name.ends_with(".7z") {
         ExtractFormat::SevenZip
+    } else if let Some(method) = super::compress::standalone_method(path) {
+        ExtractFormat::Standalone(method)
     } else {
         return Err(FileManagerError::InvalidInput(format!(
             "Unsupported archive extension: {path:?}"
@@ -605,7 +619,7 @@ fn infer_extract_format(path: &Path) -> Result<ExtractFormat, FileManagerError> 
     Ok(format)
 }
 
-/// Extract an archive into a new directory without consulting deployment metadata.
+/// Extract an archive to a new directory or decompress a stream to a new file.
 pub fn extract(archive: &Path, target: &Path, settings: &Settings) -> Result<(), FileManagerError> {
     let _guard = FileManager::acquire_paths([archive, target]);
     let format = infer_extract_format(archive)?;
@@ -629,13 +643,19 @@ pub fn extract(archive: &Path, target: &Path, settings: &Settings) -> Result<(),
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let staging = create_temp_dir_sibling(target)?;
-    let result = (|| {
-        let file = fs::File::open(archive)?;
-        match format {
-            ExtractFormat::Zip => extract_zip_file(file, &staging, ARCHIVE_LIMITS)?,
-            ExtractFormat::SevenZip => seven_zip::extract(file, &staging, ARCHIVE_LIMITS)?,
-            ExtractFormat::Tar(method) => {
+    match format {
+        ExtractFormat::Standalone(method) => standalone::restore(archive, target, method, false)?,
+        ExtractFormat::Zip => {
+            restore_container(archive, target, RestoreMode::Extract, extract_zip_file)?
+        }
+        ExtractFormat::SevenZip => {
+            restore_container(archive, target, RestoreMode::Extract, seven_zip::extract)?
+        }
+        ExtractFormat::Tar(method) => restore_container(
+            archive,
+            target,
+            RestoreMode::Extract,
+            |file, staging, limits| {
                 let reader: Box<dyn Read> = match method {
                     None => Box::new(file),
                     Some(CompressionMethod::Gzip) => Box::new(GzDecoder::new(file)),
@@ -656,15 +676,10 @@ pub fn extract(archive: &Path, target: &Path, settings: &Settings) -> Result<(),
                     }
                     Some(CompressionMethod::Bzip2) => Box::new(BzDecoder::new(file)),
                 };
-                extract_tar_with_policy(reader, &staging, ARCHIVE_LIMITS, true)?;
-            }
-        }
-        publish_staged(&staging, target, false)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&staging);
+                extract_tar_with_policy(reader, staging, limits, true)
+            },
+        )?,
     }
-    result?;
     if settings.verbose {
         println!("Extracted {archive:?} to {target:?}");
     }
@@ -917,15 +932,25 @@ fn extract_zip_limited(
     Ok(())
 }
 
+enum RestoreMode {
+    Extract,
+    Deploy { force: bool },
+}
+
 fn restore_container(
     backup: &Path,
     target: &Path,
-    force: bool,
+    mode: RestoreMode,
     unpack: impl FnOnce(fs::File, &Path, ArchiveLimits) -> Result<(), FileManagerError>,
 ) -> Result<(), FileManagerError> {
     let staging = create_temp_dir_sibling(target)?;
     let result = (|| {
         unpack(fs::File::open(backup)?, &staging, ARCHIVE_LIMITS)?;
+        // Plain extraction publishes the whole directory. A deployment renames
+        // the single original root to the authorized destination.
+        let RestoreMode::Deploy { force } = mode else {
+            return publish_staged(&staging, target, false);
+        };
 
         let mut entries = fs::read_dir(&staging)?;
         let root = entries
@@ -941,7 +966,9 @@ fn restore_container(
         publish_staged(&root, target, force)
     })();
 
-    let _ = fs::remove_dir_all(&staging);
+    if result.is_err() || matches!(mode, RestoreMode::Deploy { .. }) {
+        let _ = fs::remove_dir_all(&staging);
+    }
     result
 }
 

@@ -45,6 +45,28 @@ arkive copy --recursive myproject/ backup/myproject/ --metadata
 arkive compress [--format <FORMAT>] [--method <METHOD>] <SRC> <DEST>
 ```
 
+### Single files
+
+For a single regular file, choose a destination ending in `.gz` (gzip),
+`.zst` (Zstandard), `.lz4`, `.xz`, or `.bz2` (bzip2). Arkive writes a standard
+compressed stream containing just the file's bytes. The suffix selects the codec
+even when the configured default differs. An explicit `--method` must match.
+Use `--format standalone` to require this mode. Compound extensions such as
+`.tar.gz` are reserved for archives.
+
+```bash
+arkive compress server.log server.log.zst
+arkive extract server.log.zst restored.log
+arkive compress --format standalone database.sql database.sql.gz --metadata
+arkive deploy database.sql.gz --destination restored.sql
+```
+
+Standalone compression keeps the original, refuses existing destinations, and
+rejects directories and symbolic links. Arkive can restore up to 8 GiB of
+expanded data per standalone file, including all concatenated frames.
+
+### Archives
+
 Create a tar archive compressed with gzip, Zstandard, LZ4, XZ, or bzip2. Accepted
 methods are `gzip`/`gz`, `zstd`/`zst`, `lz4`, `xz`, and `bzip2`/`bz2`. The destination
 extension must match the selected method: `.tar.gz`/`.tgz` for gzip,
@@ -86,10 +108,14 @@ configuration setting. There is no separate `--timestamp` option.
 ## Extract
 
 ```text
-arkive extract <ARCHIVE> <DESTINATION>
+arkive extract <ARCHIVE_OR_STREAM> <DESTINATION>
 ```
 
-Extract an archive without a metadata sidecar. Arkive recognizes `.tar`,
+For standalone streams, supply a new output filename. Arkive ignores embedded
+filenames and publishes the file only after decoding succeeds. For archives,
+supply a new directory. Neither operation requires a metadata sidecar.
+
+Arkive recognizes `.tar`,
 `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.tar.lz4`, `.tar.xz`,
 `.tar.bz2`/`.tbz`/`.tbz2`, `.zip`, and `.7z` by filename. The destination must not
 exist; it is created as a directory containing the archive's top-level entries.
