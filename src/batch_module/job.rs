@@ -25,12 +25,7 @@ pub enum BatchCompressionMethod {
     Bzip2,
 }
 
-#[derive(Debug, Deserialize, Clone, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum BatchArchiveFormat {
-    Tar,
-    Zip,
-}
+pub use crate::file_module::compress::ArchiveFormat as BatchArchiveFormat;
 
 /// Explicit cleanup actions to run after a successful batch job.
 ///
@@ -98,7 +93,7 @@ pub struct Job {
 impl Job {
     pub(super) fn tar_method(&self) -> Option<CompressionMethod> {
         if !matches!(self.work_type, WorkType::Compress)
-            || self.archive_format == Some(BatchArchiveFormat::Zip)
+            || self.archive_format.unwrap_or_default() != BatchArchiveFormat::Tar
         {
             return None;
         }
@@ -113,7 +108,7 @@ impl Job {
             cleanup.options()?;
         }
         if matches!(&self.work_type, WorkType::Compress)
-            && matches!(&self.archive_format, Some(BatchArchiveFormat::Zip))
+            && self.archive_format.unwrap_or_default() != BatchArchiveFormat::Tar
             && self.compression_method.is_some()
         {
             return Err(FileManagerError::InvalidInput(
@@ -169,7 +164,11 @@ impl Job {
                 if let Some(method) = self.tar_method() {
                     fm.compress_path(method, add_timestamp)?;
                 } else {
-                    fm.compress_zip_path(add_timestamp)?;
+                    fm.compress_container_filtered(
+                        self.archive_format.unwrap_or_default(),
+                        add_timestamp,
+                        None,
+                    )?;
                 }
             }
             WorkType::Rename => fm.rename_path()?,
@@ -262,6 +261,31 @@ mod tests {
             std::fs::read(timestamped_destinations[0].join("file.txt")).unwrap(),
             b"move me"
         );
+    }
+
+    #[test]
+    fn seven_zip_batch_preview_and_validation() {
+        let temp = TestDir::new("batch-7z");
+        let source = temp.path().join("save.dat");
+        let destination = temp.path().join("backup.7z");
+        std::fs::write(&source, b"save").unwrap();
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "work_type": "compress", "archive_format": "7z",
+            "source": source, "destination": destination
+        }))
+        .unwrap();
+        job.settings = Some(Arc::new(Settings {
+            dry_run: true,
+            ..Settings::default()
+        }));
+        job.execute(None, None).unwrap();
+        assert!(!destination.exists());
+        job.settings = Some(Arc::new(Settings::default()));
+        job.execute(None, None).unwrap();
+        let archive = sevenz_rust2::Archive::open(&destination).unwrap();
+        assert_eq!(archive.files[0].name(), "save.dat");
+        job.compression_method = Some(super::BatchCompressionMethod::Gzip);
+        assert!(job.validate().is_err());
     }
 
     #[test]

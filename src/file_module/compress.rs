@@ -15,6 +15,7 @@ use crate::file_validation::handlers::{
 
 use super::manager::FileManager;
 
+mod seven_zip;
 mod zip_buffer;
 use zip_buffer::ZipBuffer;
 
@@ -47,15 +48,15 @@ pub enum CompressionMethod {
     Bzip2,
 }
 
-/// Container used for a compressed backup. Tar remains the default because it
-/// preserves the existing POSIX-oriented archive behavior; ZIP is an explicit
-/// portable interchange format with its own entry model.
+/// Container used for a compressed backup. Older manifests default to tar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArchiveFormat {
     #[default]
     Tar,
     Zip,
+    #[serde(rename = "7z")]
+    SevenZip,
 }
 
 impl FromStr for ArchiveFormat {
@@ -65,7 +66,10 @@ impl FromStr for ArchiveFormat {
         match s.to_lowercase().as_str() {
             "tar" => Ok(ArchiveFormat::Tar),
             "zip" => Ok(ArchiveFormat::Zip),
-            _ => Err(format!("Invalid archive format: {s}. Use 'tar' or 'zip'.")),
+            "7z" => Ok(ArchiveFormat::SevenZip),
+            _ => Err(format!(
+                "Invalid archive format: {s}. Use 'tar', 'zip', or '7z'."
+            )),
         }
     }
 }
@@ -228,10 +232,10 @@ impl<'a> FileManager<'a> {
         result.map(|()| (final_dst, ignore_stats))
     }
 
-    /// Create a Deflate-compressed ZIP archive. ZIP is kept separate from the
-    /// tar compression methods because it is a container format, not a codec.
-    pub fn compress_zip_path_filtered(
+    /// ZIP and 7z share portable path checks, filtering and staged publication.
+    pub fn compress_container_filtered(
         &self,
+        format: ArchiveFormat,
         add_timestamp: bool,
         matcher: Option<&IgnoreMatcher>,
     ) -> Result<(std::path::PathBuf, IgnoreStats), FileManagerError> {
@@ -241,18 +245,39 @@ impl<'a> FileManager<'a> {
         let src = self.file_path.as_path();
         let dst = self.file_dest.as_path();
 
-        crate::file_validation::handlers::validate_zip_path(dst)?;
+        let label = match format {
+            ArchiveFormat::Zip => {
+                crate::file_validation::handlers::validate_zip_path(dst)?;
+                "ZIP"
+            }
+            ArchiveFormat::SevenZip => {
+                if !dst
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+                {
+                    return Err(FileManagerError::InvalidInput(format!(
+                        "7z destinations must use the .7z extension: {dst:?}"
+                    )));
+                }
+                "7z"
+            }
+            ArchiveFormat::Tar => {
+                return Err(FileManagerError::InvalidInput(
+                    "Tar requires a compression method".into(),
+                ));
+            }
+        };
         let source_metadata = fs::symlink_metadata(src)?;
         if source_metadata.file_type().is_symlink() {
             return Err(FileManagerError::InvalidInput(format!(
-                "ZIP source must not be a symbolic link: {src:?}"
+                "{label} source must not be a symbolic link: {src:?}"
             )));
         }
         if source_metadata.is_dir() {
             valid_directory(src)?;
         } else if !source_metadata.is_file() {
             return Err(FileManagerError::InvalidInput(format!(
-                "ZIP source must be a regular file or directory: {src:?}"
+                "{label} source must be a regular file or directory: {src:?}"
             )));
         }
 
@@ -265,7 +290,7 @@ impl<'a> FileManager<'a> {
 
         if self.settings.dry_run {
             if self.settings.verbose {
-                println!("[DRY-RUN] Would create ZIP archive {final_dst:?} from {src:?}");
+                println!("[DRY-RUN] Would create {label} archive {final_dst:?} from {src:?}");
             }
             return Ok((final_dst, ignore_stats));
         }
@@ -273,29 +298,28 @@ impl<'a> FileManager<'a> {
         let staging = create_temp_file_sibling(&final_dst)?;
         let result = (|| {
             let file = fs::File::create(&staging)?;
-            let mut archive = zip::ZipWriter::new(ZipBuffer::new(file, ARCHIVE_COPY_BUFFER_BYTES));
-            let mut buffer = vec![0u8; ARCHIVE_COPY_BUFFER_BYTES];
-
-            if source_metadata.is_dir() {
-                let src_name = src.file_name().ok_or_else(|| {
-                    FileManagerError::InvalidInput("Invalid directory name".into())
-                })?;
-                append_zip_directory_filtered(
-                    &mut archive,
-                    &mut buffer,
-                    src,
-                    std::path::Path::new(src_name),
-                    matcher,
-                    &mut ignore_stats,
-                )?;
-            } else {
-                let name = src
-                    .file_name()
-                    .ok_or_else(|| FileManagerError::InvalidInput("Invalid file name".into()))?;
-                append_zip_file(&mut archive, &mut buffer, src, std::path::Path::new(name))?;
-            }
-
-            archive.finish().map_err(zip_error)?.flush()?;
+            let root = src
+                .file_name()
+                .ok_or_else(|| FileManagerError::InvalidInput("Missing source name".into()))?;
+            let mut writer = match format {
+                ArchiveFormat::Zip => ContainerWriter::Zip {
+                    archive: Box::new(zip::ZipWriter::new(ZipBuffer::new(
+                        file,
+                        ARCHIVE_COPY_BUFFER_BYTES,
+                    ))),
+                    buffer: vec![0; ARCHIVE_COPY_BUFFER_BYTES],
+                },
+                ArchiveFormat::SevenZip => ContainerWriter::SevenZip(seven_zip::Writer::new(file)?),
+                ArchiveFormat::Tar => unreachable!(),
+            };
+            writer.append(
+                src,
+                Path::new(root),
+                source_metadata.is_dir(),
+                matcher,
+                &mut ignore_stats,
+            )?;
+            writer.finish()?;
             fs::rename(&staging, &final_dst)?;
             Ok(())
         })();
@@ -307,11 +331,12 @@ impl<'a> FileManager<'a> {
         result.map(|()| (final_dst, ignore_stats))
     }
 
+    #[cfg(test)]
     pub fn compress_zip_path(
         &self,
         add_timestamp: bool,
     ) -> Result<std::path::PathBuf, FileManagerError> {
-        self.compress_zip_path_filtered(add_timestamp, None)
+        self.compress_container_filtered(ArchiveFormat::Zip, add_timestamp, None)
             .map(|(path, _)| path)
     }
 }
@@ -361,102 +386,115 @@ fn zip_options(source: &Path) -> zip::write::SimpleFileOptions {
     zip::write::SimpleFileOptions::default().compression_method(method)
 }
 
-fn zip_entry_name(path: &Path) -> Result<String, FileManagerError> {
+fn portable_entry_name(path: &Path) -> Result<String, FileManagerError> {
     let mut names = Vec::new();
     for component in path.components() {
         match component {
             std::path::Component::Normal(name) => names.push(name.to_str().ok_or_else(|| {
                 FileManagerError::InvalidInput(format!(
-                    "ZIP archive paths must be valid UTF-8: {path:?}"
+                    "Portable archive paths must be valid UTF-8: {path:?}"
                 ))
             })?),
             _ => {
                 return Err(FileManagerError::InvalidInput(format!(
-                    "ZIP archive path must be a relative descendant: {path:?}"
+                    "Portable archive path must be a relative descendant: {path:?}"
                 )));
             }
         }
     }
     if names.is_empty() {
         return Err(FileManagerError::InvalidInput(
-            "ZIP archive path must not be empty".into(),
+            "Portable archive path must not be empty".into(),
         ));
     }
     if names.iter().any(|name| name.contains('\\')) {
         return Err(FileManagerError::InvalidInput(format!(
-            "ZIP archive paths must not contain backslashes: {path:?}"
+            "Portable archive paths must not contain backslashes: {path:?}"
         )));
     }
     Ok(names.join("/"))
 }
 
-fn append_zip_file(
-    archive: &mut zip::ZipWriter<ZipBuffer<fs::File>>,
-    buffer: &mut [u8],
-    source: &Path,
-    archive_path: &Path,
-) -> Result<(), FileManagerError> {
-    let mut source_file = fs::File::open(source)?;
-    archive
-        .start_file(zip_entry_name(archive_path)?, zip_options(source))
-        .map_err(zip_error)?;
-    loop {
-        let count = match source_file.read(buffer) {
-            Ok(count) => count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if count == 0 {
-            break;
-        }
-        archive.write_all(&buffer[..count])?;
-    }
-    Ok(())
+enum ContainerWriter {
+    Zip {
+        archive: Box<zip::ZipWriter<ZipBuffer<fs::File>>>,
+        buffer: Vec<u8>,
+    },
+    SevenZip(seven_zip::Writer),
 }
 
-fn append_zip_directory_filtered(
-    archive: &mut zip::ZipWriter<ZipBuffer<fs::File>>,
-    buffer: &mut [u8],
-    source: &Path,
-    archive_path: &Path,
-    matcher: Option<&IgnoreMatcher>,
-    stats: &mut IgnoreStats,
-) -> Result<(), FileManagerError> {
-    archive
-        .add_directory(
-            format!("{}/", zip_entry_name(archive_path)?),
-            zip_options(source),
-        )
-        .map_err(zip_error)?;
-
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            return Err(FileManagerError::InvalidInput(format!(
-                "ZIP source must not contain symbolic links: {path:?}"
-            )));
+impl ContainerWriter {
+    fn finish(self) -> Result<(), FileManagerError> {
+        match self {
+            Self::Zip { archive, .. } => archive.finish().map_err(zip_error)?.flush()?,
+            Self::SevenZip(writer) => writer.finish()?,
         }
-        if let Some(matcher) = matcher
-            && matcher.excludes_entry(&entry, &path, file_type.is_dir())?
-        {
-            stats.record(&path)?;
-            continue;
-        }
-
-        let destination = archive_path.join(entry.file_name());
-        if file_type.is_dir() {
-            append_zip_directory_filtered(archive, buffer, &path, &destination, matcher, stats)?;
-        } else if file_type.is_file() {
-            append_zip_file(archive, buffer, &path, &destination)?;
-        } else {
-            return Err(FileManagerError::InvalidInput(format!(
-                "ZIP source must contain only regular files and directories: {path:?}"
-            )));
-        }
+        Ok(())
     }
-    Ok(())
+
+    fn append(
+        &mut self,
+        source: &Path,
+        archive_path: &Path,
+        directory: bool,
+        matcher: Option<&IgnoreMatcher>,
+        stats: &mut IgnoreStats,
+    ) -> Result<(), FileManagerError> {
+        let name = portable_entry_name(archive_path)?;
+        match self {
+            Self::Zip { archive, .. } if directory => {
+                archive
+                    .add_directory(format!("{name}/"), zip_options(source))
+                    .map_err(zip_error)?;
+            }
+            Self::Zip { archive, buffer } => {
+                let mut source_file = fs::File::open(source)?;
+                archive
+                    .start_file(name, zip_options(source))
+                    .map_err(zip_error)?;
+                loop {
+                    let count = match source_file.read(buffer) {
+                        Ok(count) => count,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if count == 0 {
+                        break;
+                    }
+                    archive.write_all(&buffer[..count])?;
+                }
+            }
+            Self::SevenZip(writer) => writer.append(source, &name, directory)?,
+        }
+        if !directory {
+            return Ok(());
+        }
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                return Err(FileManagerError::InvalidInput(format!(
+                    "Archive source must not contain symbolic links: {path:?}"
+                )));
+            }
+            if let Some(matcher) = matcher
+                && matcher.excludes_entry(&entry, &path, file_type.is_dir())?
+            {
+                stats.record(&path)?;
+                continue;
+            }
+
+            let destination = archive_path.join(entry.file_name());
+            if !file_type.is_dir() && !file_type.is_file() {
+                return Err(FileManagerError::InvalidInput(format!(
+                    "Archive source must contain only regular files and directories: {path:?}"
+                )));
+            }
+            self.append(&path, &destination, file_type.is_dir(), matcher, stats)?;
+        }
+        Ok(())
+    }
 }
 
 fn append_directory_filtered<W: Write>(
@@ -618,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn filtered_tar_and_zip_agree_on_patterns_sizes_and_includes() {
+    fn filtered_archives_agree_on_patterns_sizes_and_includes() {
         use crate::file_module::ignore::{IgnoreMatcher, IgnoreOptions};
         let temp = TestDir::new("archive-ignore");
         let source = temp.path().join("source");
@@ -656,9 +694,13 @@ mod tests {
                 .compress_path_filtered(CompressionMethod::Gzip, false, Some(&matcher))
                 .unwrap();
             let (_, zip_stats) = FileManager::new(&source, &zip, &settings)
-                .compress_zip_path_filtered(false, Some(&matcher))
+                .compress_container_filtered(ArchiveFormat::Zip, false, Some(&matcher))
                 .unwrap();
-            for stats in [tar_stats, zip_stats] {
+            let seven = temp.path().join("out.7z");
+            let (_, seven_stats) = FileManager::new(&source, &seven, &settings)
+                .compress_container_filtered(ArchiveFormat::SevenZip, false, Some(&matcher))
+                .unwrap();
+            for stats in [tar_stats, zip_stats, seven_stats] {
                 assert_eq!((stats.entries, stats.bytes), (2, 6));
             }
             let mut archive = tar::Archive::new(GzDecoder::new(File::open(&tar).unwrap()));
@@ -676,6 +718,15 @@ mod tests {
             let mut names: Vec<_> = archive
                 .file_names()
                 .filter(|name| !name.ends_with('/'))
+                .collect();
+            names.sort();
+            assert_eq!(names, expected);
+            let archive = sevenz_rust2::Archive::open(&seven).unwrap();
+            let mut names: Vec<_> = archive
+                .files
+                .iter()
+                .filter(|f| !f.is_directory())
+                .map(|f| f.name())
                 .collect();
             names.sort();
             assert_eq!(names, expected);

@@ -44,7 +44,7 @@ array. Supported `work_type` values are `move`, `copy`, `compress`, and
 
 Operations may use `source`, `destination`, `recursive`, `timestamp`,
 `compression_method`, `archive_format`, and `cleanup`. `archive_format` is
-`tar` by default; use `zip` for a Deflate-compressed ZIP archive.
+`tar` by default. Use `zip` for Deflate ZIP or `7z` for LZMA2 with a `.7z` destination.
 `compression_method` applies only to tar jobs.
 
 `cleanup` is an optional object that runs only the named cleanup actions after

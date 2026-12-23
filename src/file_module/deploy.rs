@@ -20,6 +20,8 @@ use crate::file_module::ops::{
 };
 use crate::settings::Settings;
 
+mod seven_zip;
+
 const MAX_ARCHIVE_ENTRIES: u64 = 100_000;
 const MAX_ARCHIVE_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -240,7 +242,10 @@ pub fn deploy(
                 })?,
                 force,
             )?,
-            ArchiveFormat::Zip => restore_zip_archive(backup, &target, force)?,
+            ArchiveFormat::Zip => restore_container(backup, &target, force, extract_zip_file)?,
+            ArchiveFormat::SevenZip => {
+                restore_container(backup, &target, force, seven_zip::extract)?
+            }
         },
     }
 
@@ -567,6 +572,7 @@ fn extract_tar_with_policy<R: Read>(
 enum ExtractFormat {
     Tar(Option<CompressionMethod>),
     Zip,
+    SevenZip,
 }
 
 fn infer_extract_format(path: &Path) -> Result<ExtractFormat, FileManagerError> {
@@ -589,6 +595,8 @@ fn infer_extract_format(path: &Path) -> Result<ExtractFormat, FileManagerError> 
         ExtractFormat::Tar(None)
     } else if name.ends_with(".zip") {
         ExtractFormat::Zip
+    } else if name.ends_with(".7z") {
+        ExtractFormat::SevenZip
     } else {
         return Err(FileManagerError::InvalidInput(format!(
             "Unsupported archive extension: {path:?}"
@@ -625,10 +633,8 @@ pub fn extract(archive: &Path, target: &Path, settings: &Settings) -> Result<(),
     let result = (|| {
         let file = fs::File::open(archive)?;
         match format {
-            ExtractFormat::Zip => {
-                let mut archive = zip::ZipArchive::new(file).map_err(zip_error)?;
-                extract_zip_limited(&mut archive, &staging, ARCHIVE_LIMITS)?;
-            }
+            ExtractFormat::Zip => extract_zip_file(file, &staging, ARCHIVE_LIMITS)?,
+            ExtractFormat::SevenZip => seven_zip::extract(file, &staging, ARCHIVE_LIMITS)?,
             ExtractFormat::Tar(method) => {
                 let reader: Box<dyn Read> = match method {
                     None => Box::new(file),
@@ -772,6 +778,15 @@ fn zip_error(error: zip::result::ZipError) -> FileManagerError {
     FileManagerError::InvalidInput(format!("ZIP archive error: {error}"))
 }
 
+fn extract_zip_file(
+    file: fs::File,
+    staging: &Path,
+    limits: ArchiveLimits,
+) -> Result<(), FileManagerError> {
+    let mut archive = zip::ZipArchive::new(file).map_err(zip_error)?;
+    extract_zip_limited(&mut archive, staging, limits)
+}
+
 fn extract_zip_limited(
     archive: &mut zip::ZipArchive<fs::File>,
     staging: &Path,
@@ -902,19 +917,15 @@ fn extract_zip_limited(
     Ok(())
 }
 
-fn restore_zip_archive(backup: &Path, target: &Path, force: bool) -> Result<(), FileManagerError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let staging = parent.join(format!(
-        ".arkive-deploy-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    fs::create_dir(&staging)?;
-
+fn restore_container(
+    backup: &Path,
+    target: &Path,
+    force: bool,
+    unpack: impl FnOnce(fs::File, &Path, ArchiveLimits) -> Result<(), FileManagerError>,
+) -> Result<(), FileManagerError> {
+    let staging = create_temp_dir_sibling(target)?;
     let result = (|| {
-        let file = fs::File::open(backup)?;
-        let mut archive = zip::ZipArchive::new(file).map_err(zip_error)?;
-        extract_zip_limited(&mut archive, &staging, ARCHIVE_LIMITS)?;
+        unpack(fs::File::open(backup)?, &staging, ARCHIVE_LIMITS)?;
 
         let mut entries = fs::read_dir(&staging)?;
         let root = entries

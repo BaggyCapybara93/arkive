@@ -4,6 +4,9 @@ use thiserror::Error;
 //Error Handling
 #[derive(Error, Debug)]
 pub enum FileManagerError {
+    #[error("7z archive error: {0}")]
+    SevenZip(#[from] sevenz_rust2::Error),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

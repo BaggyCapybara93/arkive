@@ -152,7 +152,7 @@ pub enum Command {
         ignore: IgnoreArgs,
     },
 
-    /// Compress a file or directory into a tar archive or a portable ZIP archive
+    /// Compress a file or directory into a tar, ZIP, or 7z archive
     Compress {
         /// Source path
         src: PathBuf,
@@ -163,7 +163,7 @@ pub enum Command {
         #[arg(long, help = "Compression method (gzip, zstd, lz4, xz, or bzip2)", value_parser = value_parser!(CompressionMethod))]
         method: Option<CompressionMethod>,
 
-        #[arg(long, help = "Archive format (tar or zip; default: tar)", value_parser = value_parser!(ArchiveFormat))]
+        #[arg(long, help = "Archive format (tar, zip, or 7z; default: tar)", value_parser = value_parser!(ArchiveFormat))]
         format: Option<ArchiveFormat>,
 
         /// Save portable metadata so this archive can be deployed later
@@ -664,14 +664,17 @@ fn handle_compress(
             )?;
             (backup, ignored, Some(compression_method))
         }
-        ArchiveFormat::Zip => {
+        ArchiveFormat::Zip | ArchiveFormat::SevenZip => {
             if method.is_some() {
                 return Err(AppError::InvalidInput(
                     "--method applies only to the tar archive format".into(),
                 ));
             }
-            let (backup, ignored) =
-                fm.compress_zip_path_filtered(settings.use_timestamp, Some(&matcher))?;
+            let (backup, ignored) = fm.compress_container_filtered(
+                archive_format,
+                settings.use_timestamp,
+                Some(&matcher),
+            )?;
             (backup, ignored, None)
         }
     };

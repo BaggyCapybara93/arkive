@@ -63,6 +63,12 @@ MP4, WebM, ZIP, and PDF are stored directly inside ZIP archives; other files use
 Deflate. Tar compression remains stream-wide and therefore applies to every
 entry.
 
+Use `--format 7z` with a `.7z` destination for LZMA2 compression. Arkive
+groups up to 16 files into a solid block so related files can share a
+dictionary. It starts a new block when the group would exceed 64 MiB.
+Larger files get their own block. ZIP and 7z both support ignore rules and
+`--metadata`, reject symlinks, and select their own codec. Omit `--method`.
+
 ```bash
 arkive compress data/ backup/data.tar.gz
 arkive compress --method zstd data/ backup/data.tar.zst
@@ -70,6 +76,7 @@ arkive compress --method lz4 data/ backup/data.tar.lz4
 arkive compress --method xz data/ backup/data.tar.xz
 arkive compress --method bzip2 data/ backup/data.tar.bz2
 arkive compress --format zip data/ backup/data.zip
+arkive compress --format 7z saves/ backup/saves.7z --metadata
 arkive compress data/ backup/data.tar.zst --metadata
 ```
 
@@ -84,7 +91,7 @@ arkive extract <ARCHIVE> <DESTINATION>
 
 Extract an archive without a metadata sidecar. Arkive recognizes `.tar`,
 `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.tar.lz4`, `.tar.xz`,
-`.tar.bz2`/`.tbz`/`.tbz2`, and `.zip` by filename. The destination must not
+`.tar.bz2`/`.tbz`/`.tbz2`, `.zip`, and `.7z` by filename. The destination must not
 exist; it is created as a directory containing the archive's top-level entries.
 GNU sparse tar entries are extracted as regular files. Holes are written as
 zeroes and count toward both per-file and total expanded-size limits.
@@ -98,6 +105,7 @@ and Zstandard extraction limits the decoder window to 256 MiB.
 ```bash
 arkive --dry-run extract saves.tar.zst ./extracted-saves
 arkive extract saves.tar.zst ./extracted-saves
+arkive extract backup/saves.7z ./unpacked
 ```
 
 ## Portable backup metadata and deploy
@@ -128,3 +136,8 @@ the destination. XZ deployment additionally caps decoder memory at 256 MiB.
 Tar deployment rejects symbolic link entries.
 ZIP deployment only accepts unencrypted Stored or Deflate entries and rejects
 unsafe paths, symbolic links, duplicate paths, and overlapping entries.
+
+7z extraction and deployment support unencrypted solid and non-solid archives
+with common codecs including LZMA, LZMA2, Copy, Deflate, and bzip2. The 7z
+reader uses a 256 MiB memory limit for header parsing and decoder dictionaries.
+Encrypted entries, deletion markers, and links are rejected.
