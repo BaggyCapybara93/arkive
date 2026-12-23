@@ -17,9 +17,9 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(file: File) -> Result<Self, FileManagerError> {
+    pub(super) fn new(file: File, level: u8) -> Result<Self, FileManagerError> {
         let mut archive = ArchiveWriter::new(file)?;
-        archive.set_content_methods(vec![Lzma2Options::from_level(3).into()]);
+        archive.set_content_methods(vec![Lzma2Options::from_level(level.into()).into()]);
         Ok(Self {
             archive,
             pending: Vec::new(),

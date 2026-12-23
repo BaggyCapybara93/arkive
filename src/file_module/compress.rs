@@ -20,6 +20,7 @@ mod seven_zip;
 mod standalone;
 mod zip_buffer;
 pub use plan::CompressionPlan;
+use plan::CompressionTarget;
 pub(super) use plan::standalone_method;
 use zip_buffer::ZipBuffer;
 
@@ -102,9 +103,10 @@ fn write_compressed_tar<W: Write>(
     method: CompressionMethod,
     output: W,
     zstd_workers: u32,
+    level: Option<u8>,
     append: impl FnOnce(&mut tar::Builder<&mut dyn Write>) -> Result<(), FileManagerError>,
 ) -> Result<(), FileManagerError> {
-    write_encoded(method, output, zstd_workers, false, |writer| {
+    write_encoded(method, output, zstd_workers, level, false, |writer| {
         let mut tar = tar::Builder::new(writer);
         append(&mut tar)?;
         tar.finish()?;
@@ -118,39 +120,65 @@ fn write_encoded<W: Write>(
     method: CompressionMethod,
     output: W,
     zstd_workers: u32,
+    level: Option<u8>,
     checksum: bool,
     write_content: impl FnOnce(&mut dyn Write) -> Result<(), FileManagerError>,
 ) -> Result<(), FileManagerError> {
     match method {
         CompressionMethod::Gzip => {
-            let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::default());
+            let mut encoder = flate2::write::GzEncoder::new(
+                output,
+                flate2::Compression::new(level.unwrap_or(6).into()),
+            );
             write_content(&mut encoder)?;
             encoder.finish()?;
         }
         CompressionMethod::Zstd => {
-            let mut encoder = zstd::Encoder::new(output, 3)?;
+            let mut encoder = zstd::Encoder::new(output, level.unwrap_or(3).into())?;
             encoder.include_checksum(checksum)?;
-            if zstd_workers > 0 {
+            // Ultra levels have a large per-worker memory cost.
+            if zstd_workers > 0 && level.is_none_or(|value| value < 20) {
                 encoder.multithread(zstd_workers)?;
             }
             write_content(&mut encoder)?;
             encoder.finish()?;
         }
         CompressionMethod::Lz4 => {
-            let frame = lz4_flex::frame::FrameInfo::new()
-                .block_size(lz4_flex::frame::BlockSize::Max1MB)
-                .content_checksum(checksum);
-            let mut encoder = lz4_flex::frame::FrameEncoder::with_frame_info(frame, output);
-            write_content(&mut encoder)?;
-            encoder.finish().map_err(std::io::Error::from)?;
+            if let Some(level) = level {
+                // lz4_flex has no level control. Use liblz4 for explicitly tuned frames.
+                let mut encoder = lz4::EncoderBuilder::new()
+                    .level(level.into())
+                    .block_mode(lz4::BlockMode::Independent)
+                    .block_size(lz4::BlockSize::Max1MB)
+                    .block_checksum(lz4::liblz4::BlockChecksum::NoBlockChecksum)
+                    .checksum(if checksum {
+                        lz4::ContentChecksum::ChecksumEnabled
+                    } else {
+                        lz4::ContentChecksum::NoChecksum
+                    })
+                    .build(output)?;
+                write_content(&mut encoder)?;
+                let (_, result) = encoder.finish();
+                result?;
+            } else {
+                let frame = lz4_flex::frame::FrameInfo::new()
+                    .block_size(lz4_flex::frame::BlockSize::Max1MB)
+                    .content_checksum(checksum);
+                let mut encoder = lz4_flex::frame::FrameEncoder::with_frame_info(frame, output);
+                write_content(&mut encoder)?;
+                encoder.finish().map_err(std::io::Error::from)?;
+            }
         }
         CompressionMethod::Xz => {
-            let mut encoder = xz2::write::XzEncoder::new(output, 6);
+            let mut encoder = xz2::write::XzEncoder::new(output, level.unwrap_or(6).into());
             write_content(&mut encoder)?;
             encoder.finish()?;
         }
         CompressionMethod::Bzip2 => {
-            let mut encoder = bzip2::write::BzEncoder::new(output, bzip2::Compression::default());
+            let mut encoder = bzip2::write::BzEncoder::new(
+                output,
+                bzip2::Compression::new(level.unwrap_or(6).into()),
+            );
             write_content(&mut encoder)?;
             encoder.finish()?;
         }
@@ -165,16 +193,22 @@ impl<'a> FileManager<'a> {
         add_timestamp: bool,
         matcher: Option<&IgnoreMatcher>,
     ) -> Result<(std::path::PathBuf, IgnoreStats), FileManagerError> {
-        match plan {
-            CompressionPlan::Tar(method) => {
-                self.compress_path_filtered(method, add_timestamp, matcher)
+        let level = plan.level();
+        if let Some(level) = level
+            && (self.settings.verbose || self.settings.dry_run)
+        {
+            println!("Compression level: {level}");
+        }
+        match plan.target {
+            CompressionTarget::Tar(method) => {
+                self.compress_path_filtered(method, add_timestamp, matcher, level)
             }
-            CompressionPlan::Standalone(method) => {
-                let output = self.compress_standalone(method, add_timestamp)?;
+            CompressionTarget::Standalone(method) => {
+                let output = self.compress_standalone(method, add_timestamp, level)?;
                 Ok((output, IgnoreStats::default()))
             }
-            CompressionPlan::Container(format) => {
-                self.compress_container_filtered(format, add_timestamp, matcher)
+            CompressionTarget::Container(format) => {
+                self.compress_container_filtered(format, add_timestamp, matcher, level)
             }
         }
     }
@@ -185,7 +219,7 @@ impl<'a> FileManager<'a> {
         method: CompressionMethod,
         add_timestamp: bool,
     ) -> Result<std::path::PathBuf, FileManagerError> {
-        self.compress_path_filtered(method, add_timestamp, None)
+        self.compress_path_filtered(method, add_timestamp, None, None)
             .map(|(path, _)| path)
     }
 
@@ -194,6 +228,7 @@ impl<'a> FileManager<'a> {
         method: CompressionMethod,
         add_timestamp: bool,
         matcher: Option<&IgnoreMatcher>,
+        level: Option<u8>,
     ) -> Result<(std::path::PathBuf, IgnoreStats), FileManagerError> {
         let _guard = self.acquire_lock();
         let matcher = matcher.filter(|matcher| !matcher.is_empty());
@@ -236,6 +271,7 @@ impl<'a> FileManager<'a> {
                 self.settings
                     .zstd_workers
                     .unwrap_or_else(default_zstd_workers),
+                level,
                 |tar| {
                     if src.is_dir() {
                         let src_name = src.file_name().ok_or_else(|| {
@@ -276,6 +312,7 @@ impl<'a> FileManager<'a> {
         format: ArchiveFormat,
         add_timestamp: bool,
         matcher: Option<&IgnoreMatcher>,
+        level: Option<u8>,
     ) -> Result<(std::path::PathBuf, IgnoreStats), FileManagerError> {
         let _guard = self.acquire_lock();
         let matcher = matcher.filter(|matcher| !matcher.is_empty());
@@ -344,8 +381,11 @@ impl<'a> FileManager<'a> {
                         ARCHIVE_COPY_BUFFER_BYTES,
                     ))),
                     buffer: vec![0; ARCHIVE_COPY_BUFFER_BYTES],
+                    level,
                 },
-                ArchiveFormat::SevenZip => ContainerWriter::SevenZip(seven_zip::Writer::new(file)?),
+                ArchiveFormat::SevenZip => {
+                    ContainerWriter::SevenZip(seven_zip::Writer::new(file, level.unwrap_or(3))?)
+                }
                 ArchiveFormat::Tar | ArchiveFormat::Standalone => unreachable!(),
             };
             writer.append(
@@ -372,7 +412,7 @@ impl<'a> FileManager<'a> {
         &self,
         add_timestamp: bool,
     ) -> Result<std::path::PathBuf, FileManagerError> {
-        self.compress_container_filtered(ArchiveFormat::Zip, add_timestamp, None)
+        self.compress_container_filtered(ArchiveFormat::Zip, add_timestamp, None, None)
             .map(|(path, _)| path)
     }
 }
@@ -381,7 +421,7 @@ fn zip_error(error: zip::result::ZipError) -> FileManagerError {
     FileManagerError::InvalidInput(format!("ZIP archive error: {error}"))
 }
 
-fn zip_options(source: &Path) -> zip::write::SimpleFileOptions {
+fn zip_options(source: &Path, level: Option<u8>) -> zip::write::SimpleFileOptions {
     let extension = source
         .extension()
         .and_then(|ext| ext.to_str())
@@ -419,7 +459,12 @@ fn zip_options(source: &Path) -> zip::write::SimpleFileOptions {
     } else {
         zip::CompressionMethod::Deflated
     };
-    zip::write::SimpleFileOptions::default().compression_method(method)
+    let options = zip::write::SimpleFileOptions::default().compression_method(method);
+    if method == zip::CompressionMethod::Deflated {
+        options.compression_level(level.map(i64::from))
+    } else {
+        options
+    }
 }
 
 fn portable_entry_name(path: &Path) -> Result<String, FileManagerError> {
@@ -455,6 +500,7 @@ enum ContainerWriter {
     Zip {
         archive: Box<zip::ZipWriter<ZipBuffer<fs::File>>>,
         buffer: Vec<u8>,
+        level: Option<u8>,
     },
     SevenZip(seven_zip::Writer),
 }
@@ -480,13 +526,17 @@ impl ContainerWriter {
         match self {
             Self::Zip { archive, .. } if directory => {
                 archive
-                    .add_directory(format!("{name}/"), zip_options(source))
+                    .add_directory(format!("{name}/"), zip_options(source, None))
                     .map_err(zip_error)?;
             }
-            Self::Zip { archive, buffer } => {
+            Self::Zip {
+                archive,
+                buffer,
+                level,
+            } => {
                 let mut source_file = fs::File::open(source)?;
                 archive
-                    .start_file(name, zip_options(source))
+                    .start_file(name, zip_options(source, *level))
                     .map_err(zip_error)?;
                 loop {
                     let count = match source_file.read(buffer) {
@@ -616,14 +666,20 @@ mod tests {
             .collect();
         for workers in [0, 2, 4] {
             let mut compressed = Vec::new();
-            super::write_compressed_tar(CompressionMethod::Zstd, &mut compressed, workers, |tar| {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(data.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                tar.append_data(&mut header, "data", data.as_slice())?;
-                Ok(())
-            })
+            super::write_compressed_tar(
+                CompressionMethod::Zstd,
+                &mut compressed,
+                workers,
+                None,
+                |tar| {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(data.len() as u64);
+                    header.set_mode(0o644);
+                    header.set_cksum();
+                    tar.append_data(&mut header, "data", data.as_slice())?;
+                    Ok(())
+                },
+            )
             .unwrap();
             let decoder = zstd::Decoder::new(compressed.as_slice()).unwrap();
             let mut archive = tar::Archive::new(decoder);
@@ -663,12 +719,17 @@ mod tests {
             (CompressionMethod::Bzip2, 0),
         ] {
             let fail = Rc::new(Cell::new(false));
-            let result =
-                super::write_compressed_tar(method, FailingWriter(fail.clone()), workers, |tar| {
+            let result = super::write_compressed_tar(
+                method,
+                FailingWriter(fail.clone()),
+                workers,
+                None,
+                |tar| {
                     tar.finish()?;
                     fail.set(true);
                     Ok(())
-                });
+                },
+            );
             assert!(result.is_err(), "{method:?} ignored finalization error");
         }
     }
@@ -727,14 +788,14 @@ mod tests {
             )
             .unwrap();
             let (_, tar_stats) = FileManager::new(&source, &tar, &settings)
-                .compress_path_filtered(CompressionMethod::Gzip, false, Some(&matcher))
+                .compress_path_filtered(CompressionMethod::Gzip, false, Some(&matcher), None)
                 .unwrap();
             let (_, zip_stats) = FileManager::new(&source, &zip, &settings)
-                .compress_container_filtered(ArchiveFormat::Zip, false, Some(&matcher))
+                .compress_container_filtered(ArchiveFormat::Zip, false, Some(&matcher), None)
                 .unwrap();
             let seven = temp.path().join("out.7z");
             let (_, seven_stats) = FileManager::new(&source, &seven, &settings)
-                .compress_container_filtered(ArchiveFormat::SevenZip, false, Some(&matcher))
+                .compress_container_filtered(ArchiveFormat::SevenZip, false, Some(&matcher), None)
                 .unwrap();
             for stats in [tar_stats, zip_stats, seven_stats] {
                 assert_eq!((stats.entries, stats.bytes), (2, 6));

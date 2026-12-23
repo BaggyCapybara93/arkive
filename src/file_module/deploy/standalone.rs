@@ -171,7 +171,7 @@ mod tests {
         fs::write(&original, b"seven77").unwrap();
         for (suffix, codec) in CODECS {
             let backup = temp.path().join(format!("backup.{suffix}"));
-            let plan = CompressionPlan::Standalone(codec);
+            let plan = CompressionPlan::resolve(&backup, None, None, codec).unwrap();
             FileManager::new(&original, &backup, &settings)
                 .compress_filtered(plan, false, None)
                 .unwrap();

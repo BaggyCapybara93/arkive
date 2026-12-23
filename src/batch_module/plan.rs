@@ -165,6 +165,7 @@ mod tests {
             recursive: None,
             cleanup: None,
             compression_method: None,
+            compression_level: None,
             archive_format: None,
             timestamp: None,
             settings: None,

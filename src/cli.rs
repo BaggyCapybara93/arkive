@@ -84,6 +84,32 @@ impl From<&IgnoreArgs> for IgnoreOptions {
     }
 }
 
+#[derive(Args)]
+pub struct CompressArgs {
+    /// Source path
+    src: PathBuf,
+
+    /// Destination path
+    dest: PathBuf,
+
+    #[arg(long, help = "Compression method (gzip, zstd, lz4, xz, or bzip2)", value_parser = value_parser!(CompressionMethod))]
+    method: Option<CompressionMethod>,
+
+    #[arg(long, help = "Format (tar, zip, 7z, standalone). Plain .gz, .zst, .lz4, .xz and .bz2 suffixes select standalone by default.", value_parser = value_parser!(ArchiveFormat))]
+    format: Option<ArchiveFormat>,
+
+    /// Compression level (1-9, up to 12 for LZ4 or 22 for Zstandard)
+    #[arg(long)]
+    level: Option<u8>,
+
+    /// Save portable metadata so this archive can be deployed later
+    #[arg(long)]
+    metadata: bool,
+
+    #[command(flatten)]
+    ignore: IgnoreArgs,
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Initialize the persistent metadata coordination lock
@@ -153,26 +179,7 @@ pub enum Command {
     },
 
     /// Compress one file directly or create a tar, ZIP, or 7z archive
-    Compress {
-        /// Source path
-        src: PathBuf,
-
-        /// Destination path
-        dest: PathBuf,
-
-        #[arg(long, help = "Compression method (gzip, zstd, lz4, xz, or bzip2)", value_parser = value_parser!(CompressionMethod))]
-        method: Option<CompressionMethod>,
-
-        #[arg(long, help = "Format (tar, zip, 7z, standalone). Plain .gz, .zst, .lz4, .xz and .bz2 suffixes select standalone by default.", value_parser = value_parser!(ArchiveFormat))]
-        format: Option<ArchiveFormat>,
-
-        /// Save portable metadata so this archive can be deployed later
-        #[arg(long)]
-        metadata: bool,
-
-        #[command(flatten)]
-        ignore: IgnoreArgs,
-    },
+    Compress(CompressArgs),
 
     /// Extract an archive into a new directory or decompress a stream into a new file
     Extract {
@@ -641,22 +648,18 @@ fn handle_copy(
     Ok(())
 }
 
-fn handle_compress(
-    src: &Path,
-    dest: &Path,
-    method: Option<CompressionMethod>,
-    format: Option<ArchiveFormat>,
-    metadata: bool,
-    ignore_args: &IgnoreArgs,
-    settings: &Settings,
-) -> Result<(), AppError> {
+fn handle_compress(args: &CompressArgs, settings: &Settings) -> Result<(), AppError> {
+    let src = &args.src;
+    let dest = &args.dest;
+    let plan =
+        CompressionPlan::resolve(dest, args.format, args.method, settings.compression_method)?
+            .with_level(args.level)?;
     let original = std::fs::canonicalize(src)?;
-    let matcher = IgnoreMatcher::build(src, &IgnoreOptions::from(ignore_args))?;
+    let matcher = IgnoreMatcher::build(src, &IgnoreOptions::from(&args.ignore))?;
     let fm = FileManager::new(src, dest, settings);
-    let plan = CompressionPlan::resolve(dest, format, method, settings.compression_method)?;
     let (backup, ignored) = fm.compress_filtered(plan, settings.use_timestamp, Some(&matcher))?;
     print_ignore_summary(&ignored, settings);
-    if metadata && !settings.dry_run {
+    if args.metadata && !settings.dry_run {
         deploy::save_compressed_manifest_with_ignores(
             &original,
             &backup,
@@ -1116,14 +1119,7 @@ pub fn cli_handler(
             metadata,
             ignore,
         } => handle_copy(&src, &dest, recursive, metadata, &ignore, settings),
-        Command::Compress {
-            src,
-            dest,
-            method,
-            format,
-            metadata,
-            ignore,
-        } => handle_compress(&src, &dest, method, format, metadata, &ignore, settings),
+        Command::Compress(args) => handle_compress(&args, settings),
         Command::Extract {
             archive,
             destination,

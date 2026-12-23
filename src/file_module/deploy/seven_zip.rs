@@ -128,7 +128,7 @@ mod tests {
         let settings = Settings::default();
         let format = "7z".parse::<ArchiveFormat>().unwrap();
         FileManager::new(&source, &backup, &settings)
-            .compress_container_filtered(format, false, None)
+            .compress_container_filtered(format, false, None, None)
             .unwrap();
         let archive = sevenz_rust2::Archive::open(&backup).unwrap();
         assert!(archive.is_solid);
@@ -198,7 +198,7 @@ mod tests {
         let settings = Settings::default();
         fs::write(&source, b"contents").unwrap();
         FileManager::new(&source, &backup, &settings)
-            .compress_container_filtered(ArchiveFormat::SevenZip, false, None)
+            .compress_container_filtered(ArchiveFormat::SevenZip, false, None, None)
             .unwrap();
         let output = temp.path().join("out");
         let limits = deploy::ARCHIVE_LIMITS;

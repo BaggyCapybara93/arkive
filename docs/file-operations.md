@@ -42,8 +42,32 @@ arkive copy --recursive myproject/ backup/myproject/ --metadata
 ## Compress
 
 ```text
-arkive compress [--format <FORMAT>] [--method <METHOD>] <SRC> <DEST>
+arkive compress [--format <FORMAT>] [--method <METHOD>] [--level <N>] <SRC> <DEST>
 ```
+
+### Compression levels
+
+Use `--level` to tune compression for a single command. Lower levels favor
+speed. Higher levels can save space at the cost of extra time and memory.
+The selected codec determines the allowed range for archives and single files.
+
+| Codec | Levels | Default |
+| --- | --- | --- |
+| gzip, bzip2, XZ, ZIP (Deflate) | 1–9 | 6 |
+| 7z (LZMA2) | 1–9 | 3 |
+| Zstandard | 1–22 | 3 |
+| LZ4 | 1–12 | `lz4_flex` default |
+
+```bash
+arkive compress --level 1 server.log server.log.gz
+arkive compress --method zstd --level 12 data/ backup/data.tar.zst
+arkive compress --format 7z --level 5 saves/ backup/saves.7z
+```
+
+Arkive checks the range even during a dry run. ZIP levels affect only Deflate
+entries. Explicit LZ4 levels use liblz4 and produce standard LZ4 frames.
+Zstandard levels 20–22 run single-threaded to limit memory use. Allow extra
+memory for high levels, especially when running several jobs at once.
 
 ### Single files
 

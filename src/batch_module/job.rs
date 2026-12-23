@@ -84,6 +84,8 @@ pub struct Job {
     pub recursive: Option<bool>,
     pub cleanup: Option<BatchCleanup>,
     pub compression_method: Option<BatchCompressionMethod>,
+    #[serde(alias = "level")]
+    pub compression_level: Option<u8>,
     pub archive_format: Option<BatchArchiveFormat>,
     pub timestamp: Option<bool>, // Add timestamp prefix to destination filename
     #[serde(skip)]
@@ -101,7 +103,8 @@ impl Job {
                 .copied()
                 .unwrap_or_default()
                 .compression_method,
-        )
+        )?
+        .with_level(self.compression_level)
     }
 
     pub(super) fn codec(&self) -> Option<CompressionMethod> {
@@ -117,6 +120,10 @@ impl Job {
         }
         if matches!(self.work_type, WorkType::Compress) {
             self.compression_plan()?;
+        } else if self.compression_level.is_some() {
+            return Err(FileManagerError::InvalidInput(
+                "compression_level requires a compress job".into(),
+            ));
         }
         Ok(())
     }
@@ -234,6 +241,7 @@ mod tests {
             recursive: Some(true),
             cleanup: None,
             compression_method: None,
+            compression_level: None,
             archive_format: None,
             timestamp: Some(true),
             settings: Some(Arc::new(settings)),
@@ -256,6 +264,27 @@ mod tests {
             std::fs::read(timestamped_destinations[0].join("file.txt")).unwrap(),
             b"move me"
         );
+    }
+
+    #[test]
+    fn batch_checks_compression_levels_before_execution() {
+        let temp = TestDir::new("batch-level");
+        let source = temp.path().join("data");
+        let dest = temp.path().join("data.bz2");
+        std::fs::write(&source, b"data").unwrap();
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "work_type": "compress", "source": source, "destination": dest,
+            "compression_level": 10
+        }))
+        .unwrap();
+        job.settings = Some(Arc::new(Settings::default()));
+        assert!(job.validate().is_err());
+        assert!(!dest.exists());
+        job.compression_level = Some(3);
+        job.execute(None, None).unwrap();
+        assert_eq!(&std::fs::read(&dest).unwrap()[..4], b"BZh3");
+        job.work_type = WorkType::Copy;
+        assert!(job.validate().is_err());
     }
 
     #[test]
@@ -317,6 +346,7 @@ mod tests {
             recursive: None,
             cleanup: None,
             compression_method: None,
+            compression_level: None,
             archive_format: Some(BatchArchiveFormat::Zip),
             timestamp: None,
             settings: Some(Arc::new(Settings::default())),
@@ -353,6 +383,7 @@ mod tests {
                 ..BatchCleanup::default()
             }),
             compression_method: None,
+            compression_level: None,
             archive_format: None,
             timestamp: None,
             settings: Some(Arc::new(Settings::default())),
@@ -383,6 +414,7 @@ mod tests {
             recursive: None,
             cleanup: Some(BatchCleanup::default()),
             compression_method: None,
+            compression_level: None,
             archive_format: None,
             timestamp: None,
             settings: Some(Arc::new(Settings::default())),

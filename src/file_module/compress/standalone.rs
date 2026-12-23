@@ -13,6 +13,7 @@ impl FileManager<'_> {
         &self,
         method: CompressionMethod,
         add_timestamp: bool,
+        level: Option<u8>,
     ) -> Result<PathBuf, FileManagerError> {
         let _guard = self.acquire_lock();
         let source = &self.file_path;
@@ -40,7 +41,7 @@ impl FileManager<'_> {
                 .settings
                 .zstd_workers
                 .unwrap_or_else(default_zstd_workers);
-            write_encoded(method, &mut output, workers, true, |encoder| {
+            write_encoded(method, &mut output, workers, level, true, |encoder| {
                 io::copy(&mut input, encoder)?;
                 Ok(())
             })?;
@@ -105,7 +106,7 @@ mod tests {
         let file = temp.path().join("source");
         let dest = temp.path().join("source.gz");
         fs::write(&file, b"source").unwrap();
-        let plan = CompressionPlan::Standalone(CompressionMethod::Gzip);
+        let plan = CompressionPlan::resolve(&dest, None, None, CompressionMethod::Gzip).unwrap();
         let preview = Settings {
             dry_run: true,
             ..Settings::default()
