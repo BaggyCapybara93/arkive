@@ -1,24 +1,25 @@
 # Latest agent handoff
 
-## Password encryption with RustCrypto
+## CLI modules and startup
 
 ### Changes
 
-- Replaced the uncommitted age prototype with standalone password-based
-  `encrypt` and `decrypt` commands. The [Arkive v1 format](../docs/file-operations.md#arkive-encryption-format-v1)
-  uses Argon2id and XChaCha20-Poly1305 via RustCrypto STREAM BE32.
-- Kept prompting, key derivation, streaming and file staging in `src/encryption/`.
-  Removed key generation and deferred post-quantum support to [IDEAS.md](IDEAS.md).
-  Earlier .age files need an age-compatible tool.
+- Split the CLI into command families under `src/cli/`. Each family owns its
+  argument definitions and dispatch. Global flags and settings live in `mod.rs`.
+- Updated Clap to 4.6.10 for deferred argument construction. Config operations
+  reuse the loaded configuration and ignore arguments move without cloning.
 
 ### Verification
 
-All 241 tests passed on macOS, along with formatting, Clippy with warnings
-denied and whitespace checks. Tested interactive password confirmation,
-wrong passwords and a tar.zst round trip. Tests cover an independent libsodium
-record fixture, stream boundaries, corruption, collisions and dry runs.
+All 245 tests passed on macOS, along with formatting, Clippy with warnings
+denied, whitespace checks and a release build. All 58 help pages matched the
+previous binary. Selected invalid arguments and dry runs also matched.
+
+Release parsing alone took 10–17 µs versus 50–53 µs for config get, compress
+and vault profile list (median of 11 runs of 500 parses per command).
+End-to-end startup improvements were small in local subprocess measurements.
 
 ### Remaining work
 
-The new file format needs independent review and recovery testing before use
-as the sole copy of critical data. Windows and Linux remain untested.
+Windows and Linux performance and behavior remain untested. The independent
+encryption format review is still tracked in [IDEAS.md](IDEAS.md).

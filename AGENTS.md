@@ -14,7 +14,9 @@ Preserving user data is the first priority.
 
 ## Where to work
 
-- `src/main.rs` loads settings. `src/cli.rs` defines and dispatches commands.
+- `src/main.rs` starts the CLI. `src/cli/mod.rs` merges settings and dispatches
+  commands. Keep arguments and handlers together in the relevant `src/cli/`
+  module. Use flattened command groups to preserve top-level syntax.
   Check `src/batch_module/` when changing an operation available in batch jobs.
 - `src/file_module/` implements file and archive operations. Reuse the staging
   and no-overwrite helpers in `src/file_module/ops.rs` and the path and hash
